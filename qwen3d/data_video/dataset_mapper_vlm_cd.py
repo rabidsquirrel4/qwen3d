@@ -734,16 +734,17 @@ class VlmCdDatasetMapper:
                 return None
             raise
 
+        # select_changes already applies ONLY_VISIBLE_CHANGES (or the map -> view filter)
         changes = self.select_changes(rec["changes"], fr["visibility"], before_ids, after_ids)
-        if self.vc.ONLY_VISIBLE_CHANGES:
-            changes = visible_changes(changes, fr["visibility"], before_ids, after_ids,
-                                              self.vc.MIN_VISIBLE_PIXELS)
         mode_2d = self.vc.INPUT_MODE == "2d"
 
         prompt = question(self.task, self.vc.STATE_ENCODING, self.vc.ANSWER_FORMAT,
-                          input_mode=self.vc.INPUT_MODE, n_frames=len(before_ids), same_views=before_ids == after_ids,
-                          self.vc.ANSWER_ORDER, self.vc.ANSWER_VOLUME, self.vc.ORDER_IN_PROMPT,
-                          self.vc.ANSWER_POSE, self.vc.ANSWER_BBOX, single_view=single_view)
+                          input_mode=self.vc.INPUT_MODE, n_frames=len(before_ids),
+                          same_views=before_ids == after_ids,
+                          order=self.vc.ANSWER_ORDER, volume=self.vc.ANSWER_VOLUME,
+                          order_in_prompt=self.vc.ORDER_IN_PROMPT,
+                          pose=self.vc.ANSWER_POSE, bbox=self.vc.ANSWER_BBOX,
+                          single_view=single_view)
         target = answer(self.task, changes, self.vc.ANSWER_ORDER, self.vc.ANSWER_FORMAT,
                         self.vc.ANSWER_VOLUME, self.vc.ANSWER_POSE, self.vc.ANSWER_BBOX)
 
