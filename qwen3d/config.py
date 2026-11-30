@@ -467,6 +467,10 @@ def add_maskformer2_video_config(cfg):
     cfg.VLMCD.STATE_ENCODING = "time"
     cfg.VLMCD.ONLY_VISIBLE_CHANGES = True  # answers list only changes seen in the chosen frames
     cfg.VLMCD.MIN_VISIBLE_PIXELS = 20    # pixels (at 256 px) for a change to count as seen
+    # With ONLY_VISIBLE_CHANGES, a moved object is kept only when it is seen both before (old
+    # place) and after (new place). False restores the old rule (seen in either state), which
+    # runs trained before 2026-11-30 used; pass it when evaluating them.
+    cfg.VLMCD.MOVE_SEEN_BOTH = True
     cfg.VLMCD.ANSWER_ORDER = "size"      # describe clauses: by action, then largest object first ("dataset": as stored)
     # "json": describe = JSON array of {action, class, distance_m (moved objects seen in
     # both scans)}, count = {"moved": n, ...}; "text": the earlier "moved the vase ... by 6.4 m; ..."

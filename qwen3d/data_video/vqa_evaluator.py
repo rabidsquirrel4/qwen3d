@@ -131,7 +131,8 @@ class VQAEvaluator(DatasetEvaluator):
             return {}
         out = {k: vc.get(k) for k in ("ANSWER_FORMAT", "ANSWER_ORDER", "ANSWER_VOLUME", "ORDER_IN_PROMPT",
                                        "ANSWER_POSE", "ANSWER_BBOX",
-                                       "STATE_ENCODING", "ONLY_VISIBLE_CHANGES", "FRAMES_PER_STATE")}
+                                       "STATE_ENCODING", "ONLY_VISIBLE_CHANGES", "MOVE_SEEN_BOTH",
+                                       "FRAMES_PER_STATE")}
         gen = self.cfg.get("GEN_KWARGS")
         out["MAX_NEW_TOKENS"] = gen.get("max_new_tokens") if gen else None  # json_compliance_vlm_cd.py
         return out

@@ -76,11 +76,24 @@ def sample_frame_ids(num_frames, k, is_train, rng):
     return sorted(int(rng.choice(list(c))) for c in chunks)
 
 
-def visible_changes(changes, visibility, before_ids, after_ids, min_pixels):
+def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move_seen_both=True):
     """Changes seen in the chosen frames.
 
-    A removed object must be seen before, an added one after, and a moved one in either
-    state (its old or new place), with at least ``min_pixels`` pixels in one frame.
+    A change is only visible when both states look at the spot that changed: one state shows
+    the object, the other shows the spot without it. Both walkthroughs follow the same camera
+    path, and a frame's ``pixels_before`` / ``pixels_after`` count the object's pixels from
+    that pose in the before / after render. So a before frame with ``pixels_after`` above the
+    threshold looks at where an object will be, and an after frame with ``pixels_before``
+    above it looks at where an object was. With at least ``min_pixels`` pixels in one frame:
+
+    - removed: seen in a before frame, and its old place in an after frame;
+    - added: seen in an after frame, and its new place in a before frame;
+    - moved: both of the above, for its old and its new place. With ``move_seen_both=False``
+      (``VLMCD.MOVE_SEEN_BOTH``, the rule of runs before 2026-11-30) either one is enough.
+
+    With the same frames in both states (``VLMCD.SAME_FRAMES``, every launcher) the place
+    checks always hold, so this reduces to: removed seen before, added seen after, moved seen
+    before and after (or either). They only matter when the states use different frames.
 
     Parameters
     ----------
@@ -92,28 +105,34 @@ def visible_changes(changes, visibility, before_ids, after_ids, min_pixels):
         Frames used for each state.
     min_pixels : int
         Pixel threshold at the native resolution.
+    move_seen_both : bool
+        Keep a moved object only when both its old and its new place are seen.
 
     Returns
     -------
     list of dict
-        Copies of the visible subset of ``changes``, in order, with ``seen_before`` and
-        ``seen_after`` added (a moved object's distance is only asked for when both hold).
+        Copies of the visible subset of ``changes``, in order, with ``seen_before`` (object
+        seen in a before frame) and ``seen_after`` (seen in an after frame) added; a moved
+        object's distance is only asked for when both hold, which ``move_seen_both``
+        guarantees.
     """
-    seen_before, seen_after = set(), set()
-    for i in before_ids:
-        for v in visibility.get(i) or []:
-            if (v.get("pixels_before") or 0) >= min_pixels:
-                seen_before.add(v["object"])
-    for i in after_ids:
-        for v in visibility.get(i) or []:
-            if (v.get("pixels_after") or 0) >= min_pixels:
-                seen_after.add(v["object"])
+    def seen(ids, key):
+        return {v["object"] for i in ids for v in visibility.get(i) or []
+                if (v.get(key) or 0) >= min_pixels}
+
+    seen_before = seen(before_ids, "pixels_before")    # the object, in the before scan
+    seen_after = seen(after_ids, "pixels_after")       # the object, in the after scan
+    old_place_after = seen(after_ids, "pixels_before")  # after frames that look at its old place
+    new_place_before = seen(before_ids, "pixels_after")  # before frames that look at its new place
     out = []
     for c in changes:
         o = c["object"]
-        if ((c["action"] == "remove" and o in seen_before)
-                or (c["action"] == "add" and o in seen_after)
-                or (c["action"] == "move" and (o in seen_before or o in seen_after))):
+        gone = o in seen_before and o in old_place_after     # old place seen in both states
+        appeared = o in seen_after and o in new_place_before  # new place seen in both states
+        if ((c["action"] == "remove" and gone)
+                or (c["action"] == "add" and appeared)
+                or (c["action"] == "move" and ((gone and appeared) if move_seen_both
+                                               else (gone or appeared)))):
             out.append({**c, "seen_before": o in seen_before, "seen_after": o in seen_after})
     return out
 
@@ -706,7 +725,7 @@ class VlmCdDatasetMapper:
                                              self.vc.MIN_VISIBLE_PIXELS)
         if self.vc.ONLY_VISIBLE_CHANGES:
             return visible_changes(changes, visibility, before_ids, after_ids,
-                                   self.vc.MIN_VISIBLE_PIXELS)
+                                   self.vc.MIN_VISIBLE_PIXELS, self.vc.MOVE_SEEN_BOTH)
         return changes
 
     def __call__(self, dataset_dict):
