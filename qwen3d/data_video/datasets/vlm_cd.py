@@ -347,14 +347,16 @@ def question(task, state_encoding="time", answer_format="json",
     """
     if answer_format not in ANSWER_FORMATS:
         raise ValueError(f"unknown VLMCD.ANSWER_FORMAT {answer_format!r}; expected one of {ANSWER_FORMATS}")
+    if input_mode not in INPUT_MODES:
+        raise ValueError(f"unknown VLMCD.INPUT_MODE {input_mode!r}; expected one of {INPUT_MODES}")
+    if input_mode == "2d" and single_view:
+        raise ValueError("VLMCD.INPUT_MODE 2d does not support VLMCD.AFTER_FRAMES > 0")
     if single_view:
         if state_encoding != "time":
             raise ValueError("VLMCD.AFTER_FRAMES needs VLMCD.STATE_ENCODING time")
         intro = ("The first point cloud is a map of a room; the second is what a camera sees in "
                  "the same room now, after some objects changed. Compare the view with the map. ")
-    if input_mode not in INPUT_MODES:
-        raise ValueError(f"unknown VLMCD.INPUT_MODE {input_mode!r}; expected one of {INPUT_MODES}")
-    if input_mode == "2d":
+    elif input_mode == "2d":
         n = f"{n_frames} " if n_frames else ""
         if same_views:
             intro = (f"The images show the same room filmed twice along the same camera path: {n}frames "

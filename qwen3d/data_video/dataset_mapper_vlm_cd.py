@@ -338,6 +338,9 @@ def check_flags(cfg):
         raise ValueError(f"unknown VLMCD.MAP_SOURCE {vc.MAP_SOURCE!r}; expected frames or points")
     if vc.MAP_SOURCE == "points" and not (single_view and cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.MAP_SOURCE points needs VLMCD.AFTER_FRAMES > 0 and VOXEL_POINT_ENCODER.ENABLED")
+    if vc.INPUT_MODE == "2d" and (single_view or cfg.VOXEL_POINT_ENCODER.ENABLED):
+        raise ValueError("VLMCD.INPUT_MODE 2d uses plain RGB frames: set VLMCD.AFTER_FRAMES 0, "
+                         "VLMCD.MAP_SOURCE frames and VOXEL_POINT_ENCODER.ENABLED False")
     if single_view and vc.STATE_ENCODING != "time":
         raise ValueError("VLMCD.AFTER_FRAMES > 0 needs VLMCD.STATE_ENCODING time")
     if single_view and (vc.ANSWER_POSE != "none" or vc.ANSWER_BBOX):
@@ -844,6 +847,7 @@ class VlmCdDatasetMapper:
             "qwen_grid_thw": grid_list,
             "decoder_3d": True,
             **state_info,
+            **point_info,
         }
 
     def common_fields(self, example_id, before_ids, after_ids, changes, prompt, target, num_views):
@@ -894,8 +898,6 @@ class VlmCdDatasetMapper:
             "max_frames": num_views,
             "use_ghost": False,
             "pseudo_2d_aug": False,
-            **state_info,
-            **point_info,
         }
 
     def sample_2d(self, dataset_dict, fr, before_ids, after_ids, changes, prompt, target, size):
