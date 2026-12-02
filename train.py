@@ -87,6 +87,12 @@ from qwen3d.data_video.build import (
     get_multiple_train_3d_dataset_dicts,
     merge_datasets,
 )
+from qwen3d.data_video.task_schedule import (
+    build_task_schedule_sampler,
+    schedule_enabled,
+    schedule_from_cfg,
+    task_shares_at,
+)
 
 from qwen3d.data_video.datasets.load_2d_benchmark import (
     LOAD_BENCHMARKS,
@@ -141,6 +147,18 @@ def create_ddp_model(
 
         ddp.register_comm_hook(state=None, hook=comm_hooks.fp16_compress_hook)
     return ddp
+
+
+class TaskShareHook(hooks.HookBase):
+    """Log each task's scheduled share (``vlmcd_share_<task>``) with VLMCD.TASK_SCHEDULE on."""
+
+    def __init__(self, cfg):
+        self._tasks, self._iters, self._shares = schedule_from_cfg(cfg)
+
+    def before_step(self):
+        p = task_shares_at(self.trainer.iter, self._iters, self._shares)
+        for task, share in zip(self._tasks, p):
+            self.trainer.storage.put_scalar(f"vlmcd_share_{task}", float(share), smoothing_hint=False)
 
 
 class FinalTestHook(hooks.HookBase):
@@ -232,7 +250,17 @@ class Trainer(DefaultTrainer):
         self.cfg = cfg
 
         self.register_hooks(self.build_hooks())
-    
+
+    def resume_or_load(self, resume=True):
+        super().resume_or_load(resume=resume)
+        # The task-schedule sampler maps its sample count to an iteration from start_iter. The
+        # dataloader iterator (and its workers) is only created at the first run_step, so this
+        # reaches the workers.
+        sampler = getattr(self._trainer.data_loader, "task_schedule_sampler", None)
+        if sampler is not None:
+            sampler.set_start_iter(self.start_iter)
+            logging.getLogger("detectron2").info(f"VLMCD task schedule starts at iteration {self.start_iter}")
+
     def write_metrics(
         self,
         loss_dict: Mapping[str, torch.Tensor],
@@ -412,7 +440,22 @@ class Trainer(DefaultTrainer):
         print("build_train_loader...")
         dataset_dicts_3d = get_multiple_train_3d_dataset_dicts(cfg)
         dataset_dicts_2d = get_multiple_train_2d_dataset_dicts(cfg)
-        
+
+        if schedule_enabled(cfg):
+            # VLMCD.TASK_SCHEDULE: the sampler picks each sample's task by the scheduled share
+            # (qwen3d/data_video/task_schedule.py) instead of shuffling the pool uniformly.
+            if cfg.MULTI_TASK_TRAINING or dataset_dicts_2d is not None or cfg.DATASET_MUL is not None \
+                    or cfg.BALANCE_3D_DATASETS:
+                raise ValueError("VLMCD.TASK_SCHEDULE needs a single-task-type 3D loader: unset "
+                                 "MULTI_TASK_TRAINING, DATASETS.TRAIN_2D, DATASET_MUL and BALANCE_3D_DATASETS")
+            names = [n for n in cfg.DATASETS.TRAIN if n != "cortex"]
+            sampler = build_task_schedule_sampler(cfg, names, dataset_dicts_3d)
+            data_loader = build_detection_train_loader(cfg, mapper=None, dataset=dataset_dicts_3d,
+                                                       sampler=sampler)
+            # Trainer.resume_or_load tells the sampler the resumed iteration.
+            data_loader.task_schedule_sampler = sampler
+            return data_loader
+
         if cfg.MULTI_TASK_TRAINING:
             return build_detection_train_loader_multi_task(
                 cfg,
@@ -606,6 +649,9 @@ class Trainer(DefaultTrainer):
                     max_to_keep=3,
                 )
             )
+
+        if schedule_enabled(cfg):
+            ret.append(TaskShareHook(cfg))
 
         def test_and_save_results():
             self._last_eval_results = self.test(self.cfg, self.model)

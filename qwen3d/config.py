@@ -533,3 +533,12 @@ def add_maskformer2_video_config(cfg):
     # The launchers set the describe + count test sets (682 examples each).
     cfg.VLMCD.FINAL_TEST_SETS = ()
     cfg.VLMCD.FINAL_EVAL_SUBSET = 0
+    # Task mix over training (qwen3d/data_video/task_schedule.py). Empty ITERS: the train datasets
+    # are shuffled together uniformly (each task's share = its share of the pool). Otherwise each
+    # sample draws a task with the share SHARES gives at the current iteration: one row per ITERS
+    # knot, one weight per task in TASKS (rows normalised), linear between knots, constant outside.
+    # E.g. ITERS (0, 40000), SHARES ((0.4, 0.6), (0.05, 0.95)): count 40% -> 5% over 40k iterations.
+    cfg.VLMCD.TASK_SCHEDULE = CN()
+    cfg.VLMCD.TASK_SCHEDULE.TASKS = ("count", "describe")
+    cfg.VLMCD.TASK_SCHEDULE.ITERS = ()
+    cfg.VLMCD.TASK_SCHEDULE.SHARES = ()
