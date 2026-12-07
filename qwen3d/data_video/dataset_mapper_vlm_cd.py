@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 FRAME_COLUMNS = ["example_id", "frame_index", "height", "width", "rgb_before", "rgb_after",
                  "depth_before", "depth_after", "c2w", "change_visibility"]
+# Only in releases with per-state cameras (vlm-change-detection after_path): the after frame's camera.
+OPTIONAL_FRAME_COLUMNS = ["c2w_after"]
 STATES = ("before", "after")
 
 
@@ -80,20 +82,24 @@ def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move
     """Changes seen in the chosen frames.
 
     A change is only visible when both states look at the spot that changed: one state shows
-    the object, the other shows the spot without it. Both walkthroughs follow the same camera
-    path, and a frame's ``pixels_before`` / ``pixels_after`` count the object's pixels from
-    that pose in the before / after render. So a before frame with ``pixels_after`` above the
-    threshold looks at where an object will be, and an after frame with ``pixels_before``
-    above it looks at where an object was. With at least ``min_pixels`` pixels in one frame:
+    the object, the other shows the spot without it. A frame's ``pixels_before`` /
+    ``pixels_after`` count the object's pixels in its before / after render;
+    ``pixels_after_in_before_view`` counts the after-state object from the before frame's
+    camera (the before frame looks at where the object will be) and
+    ``pixels_before_in_after_view`` the before-state object from the after frame's camera (the
+    after frame looks at where it was). Releases filmed along one shared path have no such
+    fields; there the before and after frames share a camera, so ``pixels_after`` /
+    ``pixels_before`` stand in. With at least ``min_pixels`` pixels in one frame:
 
     - removed: seen in a before frame, and its old place in an after frame;
     - added: seen in an after frame, and its new place in a before frame;
     - moved: both of the above, for its old and its new place. With ``move_seen_both=False``
       (``VLMCD.MOVE_SEEN_BOTH``, the rule of runs before 2026-11-30) either one is enough.
 
-    With the same frames in both states (``VLMCD.SAME_FRAMES``, every launcher) the place
+    On a shared path with the same frames in both states (``VLMCD.SAME_FRAMES``) the place
     checks always hold, so this reduces to: removed seen before, added seen after, moved seen
-    before and after (or either). They only matter when the states use different frames.
+    before and after (or either). They matter when the states use different frames or, with
+    independent paths, different cameras.
 
     Parameters
     ----------
@@ -116,14 +122,15 @@ def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move
         object's distance is only asked for when both hold, which ``move_seen_both``
         guarantees.
     """
-    def seen(ids, key):
+    def seen(ids, key, fallback=None):
         return {v["object"] for i in ids for v in visibility.get(i) or []
-                if (v.get(key) or 0) >= min_pixels}
+                if (v.get(key) if v.get(key) is not None else v.get(fallback) or 0) >= min_pixels}
 
     seen_before = seen(before_ids, "pixels_before")    # the object, in the before scan
     seen_after = seen(after_ids, "pixels_after")       # the object, in the after scan
-    old_place_after = seen(after_ids, "pixels_before")  # after frames that look at its old place
-    new_place_before = seen(before_ids, "pixels_after")  # before frames that look at its new place
+    # after frames that look at its old place / before frames that look at its new place
+    old_place_after = seen(after_ids, "pixels_before_in_after_view", "pixels_before")
+    new_place_before = seen(before_ids, "pixels_after_in_before_view", "pixels_after")
     out = []
     for c in changes:
         o = c["object"]
@@ -440,7 +447,9 @@ class VlmCdDatasetMapper:
                 else:
                     f = self.fs().open(loc["path"], block_size=8 * 2**20)
                 with f:
-                    table = pq.ParquetFile(f).read_row_groups(loc["row_groups"], columns=FRAME_COLUMNS)
+                    pf = pq.ParquetFile(f)
+                    columns = FRAME_COLUMNS + [c for c in OPTIONAL_FRAME_COLUMNS if c in pf.schema_arrow.names]
+                    table = pf.read_row_groups(loc["row_groups"], columns=columns)
                 ids = table["example_id"].to_numpy(zero_copy_only=False)
                 # Merged indexes (data/vlm_cd_bal) prefix ids that collide across repos;
                 # the shard rows keep the repo's own id in ``hub_example_id``.
@@ -472,8 +481,9 @@ class VlmCdDatasetMapper:
         -------
         dict
             ``rgb_<state>`` uint8 ``(V, H, W, 3)``, ``depth_<state>`` uint16 ``(V, H, W)``
-            in mm, ``c2w_<state>`` float32 ``(V, 4, 4)``, and ``visibility`` (frame index
-            to ``change_visibility``).
+            in mm, ``c2w_<state>`` float32 ``(V, 4, 4)``, ``visibility`` (frame index
+            to ``change_visibility``), and ``independent_path`` (bool array: the after
+            walkthrough was filmed along its own path, so frame k differs between states).
         """
         cache = None
         if self.vc.CACHE_DIR and not self.is_train:
@@ -489,9 +499,14 @@ class VlmCdDatasetMapper:
         fidx = table["frame_index"].to_pylist()
         row = {f: r for r, f in enumerate(fidx)}
         h, w = table["height"][0].as_py(), table["width"][0].as_py()
-        c2w = np.asarray(table["c2w"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)
+        c2w = {"before": np.asarray(table["c2w"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)}
+        # Releases with after_path "independent" film the after state along its own path; its
+        # cameras are in c2w_after. Older releases share one path and have no such column.
+        c2w["after"] = (np.asarray(table["c2w_after"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)
+                        if "c2w_after" in table.column_names else c2w["before"])
         vis_col = table["change_visibility"].to_pylist()
-        out = {"visibility": {f: vis_col[row[f]] for f in set(before_ids) | set(after_ids)}}
+        out = {"visibility": {f: vis_col[row[f]] for f in set(before_ids) | set(after_ids)},
+               "independent_path": np.array(not np.allclose(c2w["before"], c2w["after"], atol=1e-4))}
         for state, ids in (("before", before_ids), ("after", after_ids)):
             rows = [row[i] for i in ids]
             if not rows:  # VLMCD.MAP_SOURCE points: no before frames
@@ -504,7 +519,7 @@ class VlmCdDatasetMapper:
                 np.frombuffer(rgb_col[r].as_py(), np.uint8).reshape(h, w, 3) for r in rows])
             out[f"depth_{state}"] = np.stack([
                 np.frombuffer(depth_col[r].as_py(), np.uint16).reshape(h, w) for r in rows])
-            out[f"c2w_{state}"] = c2w[rows]
+            out[f"c2w_{state}"] = c2w[state][rows]
         if cache:
             os.makedirs(self.vc.CACHE_DIR, exist_ok=True)
             tmp = cache + f".{os.getpid()}.tmp.npz"
@@ -764,7 +779,7 @@ class VlmCdDatasetMapper:
 
         prompt = question(self.task, self.vc.STATE_ENCODING, self.vc.ANSWER_FORMAT,
                           input_mode=self.vc.INPUT_MODE, n_frames=len(before_ids),
-                          same_views=before_ids == after_ids,
+                          same_views=before_ids == after_ids and not bool(fr.get("independent_path", False)),
                           order=self.vc.ANSWER_ORDER, volume=self.vc.ANSWER_VOLUME,
                           order_in_prompt=self.vc.ORDER_IN_PROMPT,
                           pose=self.vc.ANSWER_POSE, bbox=self.vc.ANSWER_BBOX,
