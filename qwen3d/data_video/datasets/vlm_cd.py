@@ -121,6 +121,21 @@ def load_split(split, root=None):
         return [line.strip() for line in f if line.strip()]
 
 
+def true_change_count(rec):
+    """Number of changes in an example: ``total_changes`` if the index has it, else ``len(changes)``.
+
+    Parameters
+    ----------
+    rec : dict
+        Index record.
+
+    Returns
+    -------
+    int
+    """
+    return int(rec["total_changes"]) if "total_changes" in rec else len(rec["changes"])
+
+
 def clean_surface(name):
     """Readable support-surface name.
 

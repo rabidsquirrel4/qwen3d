@@ -442,7 +442,9 @@ class VlmCdDatasetMapper:
                 with f:
                     table = pq.ParquetFile(f).read_row_groups(loc["row_groups"], columns=FRAME_COLUMNS)
                 ids = table["example_id"].to_numpy(zero_copy_only=False)
-                table = table.filter(ids == example_id)
+                # Merged indexes (data/vlm_cd_bal) prefix ids that collide across repos;
+                # the shard rows keep the repo's own id in ``hub_example_id``.
+                table = table.filter(ids == rec.get("hub_example_id", example_id))
                 if table.num_rows == 0:
                     raise KeyError(f"{example_id} not in {loc}")
                 return table.sort_by("frame_index")
@@ -550,7 +552,7 @@ class VlmCdDatasetMapper:
                 time.sleep(wait)
         else:
             raise RuntimeError(f"vlmcd: could not read points of {example_id}") from last
-        if t["example_id"][0].as_py() != example_id:
+        if t["example_id"][0].as_py() != rec.get("hub_example_id", example_id):
             raise KeyError(f"{example_id} is not in {loc}")
         origin = np.asarray(t["pc_origin"][0].as_py(), np.float32)
         scale = np.float32(t["pc_scale"][0].as_py())

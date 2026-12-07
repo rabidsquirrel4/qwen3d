@@ -295,7 +295,12 @@ def _train_loader_from_config(cfg, mapper, *, dataset=None, sampler=None):
         logger = logging.getLogger(__name__)
         logger.info("Using training sampler {}".format(sampler_name))
         print("len(dataset)", len(dataset))
-        sampler = TrainingSampler(len(dataset))
+        if sampler_name == "CountBalancedSampler":
+            sampler = CountBalancedSampler(vlmcd_change_counts(dataset),
+                                           seed=cfg.SEED if cfg.SEED >= 0 else None,
+                                           alpha=cfg.DATALOADER.COUNT_BALANCE_ALPHA)
+        else:
+            sampler = TrainingSampler(len(dataset))
 
     return {
         "dataset": dataset,
@@ -821,3 +826,82 @@ class MultiTaskTrainingSampler(Sampler):
         while True:
             rand_perm = torch.randperm(len(indices), generator=g)
             yield from indices[rand_perm].tolist()
+
+
+def vlmcd_change_counts(dataset):
+    """True change count (``total_changes`` else ``len(changes)``) of every VLM-CD entry.
+
+    ``dataset`` is the train loader's dataset: a list of dataset dicts, or the
+    ``ConcatDataset`` / ``MapDataset`` nesting built by ``merge_datasets``.
+    """
+    from qwen3d.data_video.datasets.vlm_cd import load_index, true_change_count
+
+    def dicts(ds):
+        if isinstance(ds, torch.utils.data.ConcatDataset):
+            return [d for sub in ds.datasets for d in dicts(sub)]
+        if isinstance(ds, MapDataset):
+            return dicts(ds._dataset)
+        return list(ds)
+
+    flat = dicts(dataset)
+    assert len(flat) == len(dataset), f"flattened {len(flat)} dicts for a dataset of {len(dataset)}"
+    index = load_index()["examples"]
+    return [true_change_count(index[d["example_id"]]) for d in flat]
+
+
+class CountBalancedSampler(Sampler):
+    """Infinite training sampler that reweights change counts by a power ``alpha``.
+
+    Each draw picks a count ``c`` among the counts present in ``counts`` with probability
+    proportional to ``n_c ** (1 - alpha)`` (``n_c`` = entries with count ``c``), then a
+    dataset index uniformly among the entries with that count. ``alpha`` = 0 is natural
+    sampling (every entry equally likely), 0.5 square-root reweighting, 1 every count
+    equally often. Like detectron2's ``TrainingSampler``, all ranks generate the same
+    seeded stream and rank ``r`` keeps ``indices[r::world_size]``.
+    """
+
+    def __init__(self, counts, seed: Optional[int] = None, alpha: float = 1.0):
+        """
+        Args:
+            counts (list[int]): change count of each dataset entry.
+            seed (int): seed shared by all ranks; None = ``comm.shared_random_seed()``.
+            alpha (float): count reweighting power; P(count c) ~ n_c ** (1 - alpha).
+        """
+        counts = np.asarray(counts)
+        if counts.size == 0:
+            raise ValueError("CountBalancedSampler needs a non-empty dataset")
+        self._counts = np.unique(counts)
+        self._groups = [np.flatnonzero(counts == c) for c in self._counts]
+        sizes = np.array([len(g) for g in self._groups], dtype=np.float64)
+        self._alpha = float(alpha)
+        weights = sizes ** (1.0 - self._alpha)
+        self._probs = weights / weights.sum()
+        if seed is None:
+            seed = comm.shared_random_seed()
+        self._seed = int(seed)
+        self._rank = comm.get_rank()
+        self._world_size = comm.get_world_size()
+        logger = logging.getLogger(__name__)
+        logger.info(
+            "CountBalancedSampler: dataset entries per change count: "
+            + ", ".join(f"{c}: {len(g)}" for c, g in zip(self._counts.tolist(), self._groups)))
+        logger.info(
+            f"CountBalancedSampler: alpha={alpha}, draw probability per change count: "
+            + ", ".join(f"{c}: {p:.4f}" for c, p in zip(self._counts.tolist(), self._probs.tolist())))
+
+    def __iter__(self):
+        yield from itertools.islice(self._infinite_indices(), self._rank, None, self._world_size)
+
+    def _infinite_indices(self):
+        rng = np.random.default_rng(self._seed)
+        sizes = np.array([len(g) for g in self._groups])
+        cdf = np.cumsum(self._probs)
+        cdf[-1] = 1.0
+        while True:
+            if self._alpha == 1.0:   # uniform over counts: the same stream as before alpha existed
+                group = rng.integers(len(self._groups), size=4096)
+            else:
+                group = np.searchsorted(cdf, rng.random(4096), side="right")
+            pick = (rng.random(4096) * sizes[group]).astype(np.int64)
+            for gi, j in zip(group.tolist(), pick.tolist()):
+                yield int(self._groups[gi][j])
