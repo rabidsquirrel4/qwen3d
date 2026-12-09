@@ -461,6 +461,11 @@ def add_maskformer2_video_config(cfg):
     cfg.VLMCD = CN()
     cfg.VLMCD.FRAMES_PER_STATE = 16      # frames from each of the before / after walkthroughs (128 each)
     cfg.VLMCD.SAME_FRAMES = True         # use the same camera views for both states
+    # Releases with two camera paths per scene (walkthrough.after_path "independent") render both
+    # states along both paths. "same": both states' frames from the before path (paired views);
+    # "cross": before-state frames from the before path, after-state frames from the after path.
+    # Single-path data (no `path` column, or after_path "same") always behaves as "same".
+    cfg.VLMCD.PATH_MODE = "same"
     cfg.VLMCD.IMAGE_SIZE = 448           # upsample the 256 px frames (0 keeps 256: 81 instead of 256 tokens/frame)
     cfg.VLMCD.AFTER_OFFSET = 20.0        # metres the after scan is shifted along +x (rooms are < 11 m)
     # "time": two point-cloud blocks at true coordinates, told apart by their RoPE time position

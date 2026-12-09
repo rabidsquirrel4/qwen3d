@@ -45,9 +45,11 @@ logger = logging.getLogger(__name__)
 
 FRAME_COLUMNS = ["example_id", "frame_index", "height", "width", "rgb_before", "rgb_after",
                  "depth_before", "depth_after", "c2w", "change_visibility"]
-# Only in releases with per-state cameras (vlm-change-detection after_path): the after frame's camera.
-OPTIONAL_FRAME_COLUMNS = ["c2w_after"]
+# Only in two-path releases (vlm-change-detection after_path "independent"): which camera path
+# ("before" / "after") a row belongs to. Both states are rendered along both paths.
+OPTIONAL_FRAME_COLUMNS = ["path"]
 STATES = ("before", "after")
+_WARNED_SINGLE_PATH = False  # PATH_MODE cross on single-path data: warned once per process
 
 
 def sample_frame_ids(num_frames, k, is_train, rng):
@@ -78,41 +80,48 @@ def sample_frame_ids(num_frames, k, is_train, rng):
     return sorted(int(rng.choice(list(c))) for c in chunks)
 
 
-def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move_seen_both=True):
+def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move_seen_both=True,
+                    visibility_after=None):
     """Changes seen in the chosen frames.
 
     A change is only visible when both states look at the spot that changed: one state shows
     the object, the other shows the spot without it. A frame's ``pixels_before`` /
-    ``pixels_after`` count the object's pixels in its before / after render;
-    ``pixels_after_in_before_view`` counts the after-state object from the before frame's
-    camera (the before frame looks at where the object will be) and
-    ``pixels_before_in_after_view`` the before-state object from the after frame's camera (the
-    after frame looks at where it was). Releases filmed along one shared path have no such
-    fields; there the before and after frames share a camera, so ``pixels_after`` /
-    ``pixels_before`` stand in. With at least ``min_pixels`` pixels in one frame:
+    ``pixels_after`` count the object's pixels in the before / after render from that frame's
+    camera; every camera path renders both states, so each frame knows both. With at least
+    ``min_pixels`` pixels in one frame:
 
     - removed: seen in a before frame, and its old place in an after frame;
     - added: seen in an after frame, and its new place in a before frame;
     - moved: both of the above, for its old and its new place. With ``move_seen_both=False``
       (``VLMCD.MOVE_SEEN_BOTH``, the rule of runs before 2026-11-30) either one is enough.
 
-    On a shared path with the same frames in both states (``VLMCD.SAME_FRAMES``) the place
-    checks always hold, so this reduces to: removed seen before, added seen after, moved seen
-    before and after (or either). They matter when the states use different frames or, with
-    independent paths, different cameras.
+    ``visibility`` holds the frames of the path the before state is taken from and
+    ``visibility_after`` those of the path the after state is taken from (``None``: the same
+    path, ``VLMCD.PATH_MODE same``). Seen before = ``pixels_before`` in a chosen before frame;
+    seen after = ``pixels_after`` in a chosen after frame; the new place is seen by a before
+    frame with ``pixels_after`` (that camera looks where the object will be) and the old place
+    by an after frame with ``pixels_before``. In ``PATH_MODE cross`` the before frames are on
+    the before path and the after frames on the after path, so the place checks use the other
+    state's render from the same camera on each path.
+
+    On one path with the same frames in both states (``VLMCD.SAME_FRAMES``) the place checks
+    always hold, so this reduces to: removed seen before, added seen after, moved seen before
+    and after (or either). They matter when the states use different frames or paths.
 
     Parameters
     ----------
     changes : list of dict
         Index change records (``object``, ``action``, ...).
     visibility : dict of int to list of dict
-        ``change_visibility`` per frame index.
+        ``change_visibility`` per frame index of the before state's path.
     before_ids, after_ids : list of int
         Frames used for each state.
     min_pixels : int
         Pixel threshold at the native resolution.
     move_seen_both : bool
         Keep a moved object only when both its old and its new place are seen.
+    visibility_after : dict of int to list of dict, optional
+        ``change_visibility`` per frame index of the after state's path.
 
     Returns
     -------
@@ -122,15 +131,18 @@ def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move
         object's distance is only asked for when both hold, which ``move_seen_both``
         guarantees.
     """
-    def seen(ids, key, fallback=None):
-        return {v["object"] for i in ids for v in visibility.get(i) or []
-                if (v.get(key) if v.get(key) is not None else v.get(fallback) or 0) >= min_pixels}
+    if visibility_after is None:
+        visibility_after = visibility
 
-    seen_before = seen(before_ids, "pixels_before")    # the object, in the before scan
-    seen_after = seen(after_ids, "pixels_after")       # the object, in the after scan
+    def seen(vis, ids, key):
+        return {v["object"] for i in ids for v in vis.get(i) or []
+                if (v.get(key) or 0) >= min_pixels}
+
+    seen_before = seen(visibility, before_ids, "pixels_before")       # the object, in the before scan
+    seen_after = seen(visibility_after, after_ids, "pixels_after")    # the object, in the after scan
     # after frames that look at its old place / before frames that look at its new place
-    old_place_after = seen(after_ids, "pixels_before_in_after_view", "pixels_before")
-    new_place_before = seen(before_ids, "pixels_after_in_before_view", "pixels_after")
+    old_place_after = seen(visibility_after, after_ids, "pixels_before")
+    new_place_before = seen(visibility, before_ids, "pixels_after")
     out = []
     for c in changes:
         o = c["object"]
@@ -356,7 +368,7 @@ def check_flags(cfg):
     Raises
     ------
     ValueError
-        On an unknown ``MAP_SOURCE`` or an unsupported combination.
+        On an unknown ``MAP_SOURCE`` / ``PATH_MODE`` or an unsupported combination.
     """
     vc = cfg.VLMCD
     single_view = int(vc.AFTER_FRAMES) > 0
@@ -364,6 +376,11 @@ def check_flags(cfg):
         raise ValueError(f"unknown VLMCD.MAP_SOURCE {vc.MAP_SOURCE!r}; expected frames or points")
     if vc.MAP_SOURCE == "points" and not (single_view and cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.MAP_SOURCE points needs VLMCD.AFTER_FRAMES > 0 and VOXEL_POINT_ENCODER.ENABLED")
+    if vc.PATH_MODE not in ("same", "cross"):
+        raise ValueError(f"unknown VLMCD.PATH_MODE {vc.PATH_MODE!r}; expected same or cross")
+    if vc.PATH_MODE == "cross" and single_view:
+        raise ValueError("VLMCD.PATH_MODE cross needs VLMCD.AFTER_FRAMES 0 (the map -> view "
+                         "visibility assumes one camera path)")
     if vc.INPUT_MODE == "2d" and (single_view or cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.INPUT_MODE 2d uses plain RGB frames: set VLMCD.AFTER_FRAMES 0, "
                          "VLMCD.MAP_SOURCE frames and VOXEL_POINT_ENCODER.ENABLED False")
@@ -434,7 +451,8 @@ class VlmCdDatasetMapper:
         Returns
         -------
         pyarrow.Table
-            The example's rows of ``FRAME_COLUMNS``, sorted by ``frame_index``.
+            The example's rows of ``FRAME_COLUMNS`` (and ``path`` when the shard has it),
+            sorted by ``frame_index``.
         """
         loc = rec["frames"]
         last = None
@@ -482,33 +500,43 @@ class VlmCdDatasetMapper:
         dict
             ``rgb_<state>`` uint8 ``(V, H, W, 3)``, ``depth_<state>`` uint16 ``(V, H, W)``
             in mm, ``c2w_<state>`` float32 ``(V, 4, 4)``, ``visibility`` (frame index
-            to ``change_visibility``), and ``independent_path`` (bool array: the after
-            walkthrough was filmed along its own path, so frame k differs between states).
+            to ``change_visibility`` on the before state's path), ``visibility_after`` (the
+            same on the after state's path), and ``cross_path`` (bool array: the after state
+            comes from the after camera path, ``VLMCD.PATH_MODE cross`` on two-path data).
         """
         cache = None
         if self.vc.CACHE_DIR and not self.is_train:
-            key = hashlib.md5(f"{before_ids}|{after_ids}".encode()).hexdigest()[:10]
+            key = hashlib.md5(f"{before_ids}|{after_ids}|{self.vc.PATH_MODE}".encode()).hexdigest()[:10]
             cache = os.path.join(self.vc.CACHE_DIR, f"{example_id}_{key}.npz")
             if os.path.exists(cache):
                 with np.load(cache, allow_pickle=True) as z:
-                    out = {k: z[k] for k in z.files if k != "visibility"}
+                    out = {k: z[k] for k in z.files if not k.startswith("visibility")}
                     out["visibility"] = z["visibility"].item()
+                    out["visibility_after"] = z["visibility_after"].item()
                 return out
 
         table = self.read_example_frames(example_id, rec)
         fidx = table["frame_index"].to_pylist()
-        row = {f: r for r, f in enumerate(fidx)}
+        # Two-path releases tag each row with its camera path; older ones have one path.
+        paths = table["path"].to_pylist() if "path" in table.column_names else ["before"] * len(fidx)
+        cross = self.vc.PATH_MODE == "cross" and "after" in paths
+        if self.vc.PATH_MODE == "cross" and not cross:
+            global _WARNED_SINGLE_PATH
+            if not _WARNED_SINGLE_PATH:
+                logger.warning(f"vlmcd: PATH_MODE cross, but {example_id} has one camera path; "
+                               "single-path examples use the before path")
+                _WARNED_SINGLE_PATH = True
+        path_of = {"before": "before", "after": "after" if cross else "before"}
+        row = {(p, f): r for r, (p, f) in enumerate(zip(paths, fidx))}
         h, w = table["height"][0].as_py(), table["width"][0].as_py()
-        c2w = {"before": np.asarray(table["c2w"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)}
-        # Releases with after_path "independent" film the after state along its own path; its
-        # cameras are in c2w_after. Older releases share one path and have no such column.
-        c2w["after"] = (np.asarray(table["c2w_after"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)
-                        if "c2w_after" in table.column_names else c2w["before"])
+        c2w = np.asarray(table["c2w"].to_pylist(), dtype=np.float32).reshape(-1, 4, 4)
         vis_col = table["change_visibility"].to_pylist()
-        out = {"visibility": {f: vis_col[row[f]] for f in set(before_ids) | set(after_ids)},
-               "independent_path": np.array(not np.allclose(c2w["before"], c2w["after"], atol=1e-4))}
+        out = {"visibility": {f: vis_col[row["before", f]] for f in set(before_ids) | set(after_ids)},
+               "cross_path": np.array(cross)}
+        out["visibility_after"] = ({f: vis_col[row["after", f]] for f in set(before_ids) | set(after_ids)}
+                                   if cross else out["visibility"])
         for state, ids in (("before", before_ids), ("after", after_ids)):
-            rows = [row[i] for i in ids]
+            rows = [row[path_of[state], i] for i in ids]
             if not rows:  # VLMCD.MAP_SOURCE points: no before frames
                 out[f"rgb_{state}"] = np.zeros((0, h, w, 3), np.uint8)
                 out[f"depth_{state}"] = np.zeros((0, h, w), np.uint16)
@@ -519,12 +547,13 @@ class VlmCdDatasetMapper:
                 np.frombuffer(rgb_col[r].as_py(), np.uint8).reshape(h, w, 3) for r in rows])
             out[f"depth_{state}"] = np.stack([
                 np.frombuffer(depth_col[r].as_py(), np.uint16).reshape(h, w) for r in rows])
-            out[f"c2w_{state}"] = c2w[state][rows]
+            out[f"c2w_{state}"] = c2w[rows]
         if cache:
             os.makedirs(self.vc.CACHE_DIR, exist_ok=True)
             tmp = cache + f".{os.getpid()}.tmp.npz"
-            np.savez(tmp, **{k: v for k, v in out.items() if k != "visibility"},
-                     visibility=np.array(out["visibility"], dtype=object))
+            np.savez(tmp, **{k: v for k, v in out.items() if not k.startswith("visibility")},
+                     visibility=np.array(out["visibility"], dtype=object),
+                     visibility_after=np.array(out["visibility_after"], dtype=object))
             os.replace(tmp, cache)
         return out
 
@@ -718,7 +747,7 @@ class VlmCdDatasetMapper:
             after_ids = sample_frame_ids(n, k, self.is_train, rng)
         return before_ids, after_ids
 
-    def select_changes(self, changes, visibility, before_ids, after_ids):
+    def select_changes(self, changes, visibility, before_ids, after_ids, visibility_after=None):
         """The changes the target lists, by pathway.
 
         Parameters
@@ -726,9 +755,11 @@ class VlmCdDatasetMapper:
         changes : list of dict
             The example's change records.
         visibility : dict
-            ``load_frames``'s per-frame visibility.
+            ``load_frames``'s per-frame visibility on the before state's path.
         before_ids, after_ids : list of int
             From ``select_frame_ids``.
+        visibility_after : dict, optional
+            The same on the after state's path (``PATH_MODE cross``); ``None``: one path.
 
         Returns
         -------
@@ -742,7 +773,8 @@ class VlmCdDatasetMapper:
                                              self.vc.MIN_VISIBLE_PIXELS)
         if self.vc.ONLY_VISIBLE_CHANGES:
             return visible_changes(changes, visibility, before_ids, after_ids,
-                                   self.vc.MIN_VISIBLE_PIXELS, self.vc.MOVE_SEEN_BOTH)
+                                   self.vc.MIN_VISIBLE_PIXELS, self.vc.MOVE_SEEN_BOTH,
+                                   visibility_after=visibility_after)
         return changes
 
     def __call__(self, dataset_dict):
@@ -774,12 +806,14 @@ class VlmCdDatasetMapper:
             raise
 
         # select_changes already applies ONLY_VISIBLE_CHANGES (or the map -> view filter)
-        changes = self.select_changes(rec["changes"], fr["visibility"], before_ids, after_ids)
+        cross = bool(fr["cross_path"])
+        changes = self.select_changes(rec["changes"], fr["visibility"], before_ids, after_ids,
+                                      fr["visibility_after"] if cross else None)
         mode_2d = self.vc.INPUT_MODE == "2d"
 
         prompt = question(self.task, self.vc.STATE_ENCODING, self.vc.ANSWER_FORMAT,
                           input_mode=self.vc.INPUT_MODE, n_frames=len(before_ids),
-                          same_views=before_ids == after_ids and not bool(fr.get("independent_path", False)),
+                          same_views=before_ids == after_ids and not cross,
                           order=self.vc.ANSWER_ORDER, volume=self.vc.ANSWER_VOLUME,
                           order_in_prompt=self.vc.ORDER_IN_PROMPT,
                           pose=self.vc.ANSWER_POSE, bbox=self.vc.ANSWER_BBOX,
