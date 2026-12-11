@@ -39,7 +39,7 @@ import torch
 from PIL import Image
 
 from .data_utils import get_multiview_xyz, qwen_preprocess_frames
-from .datasets.vlm_cd import ACTIONS, answer, dataset_task, load_index, question
+from .datasets.vlm_cd import ACTIONS, CENTERS, answer, dataset_task, load_index, question
 
 logger = logging.getLogger(__name__)
 
@@ -362,9 +362,11 @@ def check_flags(cfg):
                          "VLMCD.MAP_SOURCE frames and VOXEL_POINT_ENCODER.ENABLED False")
     if single_view and vc.STATE_ENCODING != "time":
         raise ValueError("VLMCD.AFTER_FRAMES > 0 needs VLMCD.STATE_ENCODING time")
-    if single_view and (vc.ANSWER_POSE != "none" or vc.ANSWER_BBOX):
-        raise ValueError("VLMCD.AFTER_FRAMES > 0 with ANSWER_POSE / ANSWER_BBOX is untested; "
-                         "use ANSWER_POSE none and ANSWER_BBOX False (or relax check_flags)")
+    if vc.ANSWER_CENTER not in CENTERS:
+        raise ValueError(f"unknown VLMCD.ANSWER_CENTER {vc.ANSWER_CENTER!r}; expected one of {CENTERS}")
+    if single_view and (vc.ANSWER_POSE != "none" or vc.ANSWER_BBOX or vc.ANSWER_CENTER != "none"):
+        raise ValueError("VLMCD.AFTER_FRAMES > 0 with ANSWER_POSE / ANSWER_BBOX / ANSWER_CENTER is untested; "
+                         "use ANSWER_POSE none, ANSWER_BBOX False and ANSWER_CENTER none (or relax check_flags)")
 
 
 class VlmCdDatasetMapper:
@@ -768,9 +770,10 @@ class VlmCdDatasetMapper:
                           order=self.vc.ANSWER_ORDER, volume=self.vc.ANSWER_VOLUME,
                           order_in_prompt=self.vc.ORDER_IN_PROMPT,
                           pose=self.vc.ANSWER_POSE, bbox=self.vc.ANSWER_BBOX,
-                          single_view=single_view)
+                          single_view=single_view, center=self.vc.ANSWER_CENTER)
         target = answer(self.task, changes, self.vc.ANSWER_ORDER, self.vc.ANSWER_FORMAT,
-                        self.vc.ANSWER_VOLUME, self.vc.ANSWER_POSE, self.vc.ANSWER_BBOX)
+                        self.vc.ANSWER_VOLUME, self.vc.ANSWER_POSE, self.vc.ANSWER_BBOX,
+                        self.vc.ANSWER_CENTER)
 
         native = fr["rgb_before"].shape[1]
         size = int(self.vc.IMAGE_SIZE) if self.vc.IMAGE_SIZE > 0 else native

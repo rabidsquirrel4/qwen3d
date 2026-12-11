@@ -491,6 +491,13 @@ def add_maskformer2_video_config(cfg):
     # and bbox_after (moved / added objects seen after), {"center", "size"} in metres. Needs the
     # AABB sizes in index.json (prepare_vlm_cd.py).
     cfg.VLMCD.ANSWER_BBOX = False
+    # json describe entries also give "bbox_center": [x, y, z] in metres, one point per object:
+    # where a removed or moved object was before the change, where an added object is after it
+    # (only when the object is seen in that state). "none": no bbox_center; "obb": the centre of
+    # the object-frame (oriented) box, which needs obb_center_before / obb_center_after in
+    # index.json (prepare_vlm_cd.py since 2026-12-11); "aabb": the centre of the world
+    # axis-aligned box, the same point as bbox_before / bbox_after's "center".
+    cfg.VLMCD.ANSWER_CENTER = "none"
     # Map -> single view: the before scan (FRAMES_PER_STATE frames) is the map, the after scan
     # only AFTER_FRAMES RGB-D views (0: the usual FRAMES_PER_STATE / SAME_FRAMES views). The
     # answer then lists the changes those views reveal (visible_changes_from_view). Needs an

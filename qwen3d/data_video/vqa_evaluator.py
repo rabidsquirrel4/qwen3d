@@ -130,7 +130,7 @@ class VQAEvaluator(DatasetEvaluator):
         if not vc:
             return {}
         out = {k: vc.get(k) for k in ("ANSWER_FORMAT", "ANSWER_ORDER", "ANSWER_VOLUME", "ORDER_IN_PROMPT",
-                                       "ANSWER_POSE", "ANSWER_BBOX",
+                                       "ANSWER_POSE", "ANSWER_BBOX", "ANSWER_CENTER",
                                        "STATE_ENCODING", "ONLY_VISIBLE_CHANGES", "MOVE_SEEN_BOTH",
                                        "FRAMES_PER_STATE")}
         gen = self.cfg.get("GEN_KWARGS")

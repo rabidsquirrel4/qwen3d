@@ -25,10 +25,10 @@ Tasks:
     answers under the generation limit). ``volume_m3`` (``VLMCD.ANSWER_VOLUME``, the
     object-frame bounding-box volume from ``prepare_vlm_cd.py``, 3 significant digits) is
     the key ``VLMCD.ANSWER_ORDER size`` sorts by, so the target shows why entries come in
-    their order. ``distance_m`` (how far
-    the object's origin travelled, from the dataset's ``displacement_meters``) is given
-    only for moved objects seen in both scans, the only ones whose distance the model can
-    measure. With ``text`` it is one clause per change, e.g. ``moved the vase on the
+    their order. ``distance_m`` (how far the object travelled, the index's ``displacement_m``)
+    is given only for moved objects seen in both scans, the only ones whose distance the
+    model can measure. ``VLMCD.ANSWER_CENTER`` adds ``bbox_center`` (see ``change_record``).
+    With ``text`` it is one clause per change, e.g. ``moved the vase on the
     diningtable by 6.40 m; removed the statue from the shelfmesh`` (distances in
     ``DISTANCE_DECIMALS`` decimals, the same as ``distance_m``).
 ``count``
@@ -55,6 +55,11 @@ ANSWER_FORMATS = ("json", "text")
 DISTANCE_DECIMALS = 2  # centimetres: a tenth of moves travel under 0.2 m
 POSES = ("none", "orient", "finalpose")  # VLMCD.ANSWER_POSE
 POSE_DECIMALS = 2      # centimetres for the translation of final_pose; angles use one decimal
+CENTERS = ("none", "obb", "aabb")  # VLMCD.ANSWER_CENTER
+# bbox_center: the state the point is given in, per action (where a removed or moved object was,
+# where an added one is), and the index fields holding it per VLMCD.ANSWER_CENTER.
+CENTER_STATE = {"remove": "before", "move": "before", "add": "after"}
+CENTER_FIELD = {"obb": "obb_center_{}", "aabb": "center_{}"}
 VOLUME_DIGITS = 3      # significant digits of volume_m3 (objects span ~1e-5 to ~1 m^3)
 
 _INDEX_CACHE = {}
@@ -230,7 +235,7 @@ def round_significant(x, digits=VOLUME_DIGITS):
     return round(x, digits - 1 - math.floor(math.log10(abs(x))))
 
 
-def change_record(change, volume=True, pose="none", bbox=False):
+def change_record(change, volume=True, pose="none", bbox=False, center="none"):
     """One entry of a ``json`` ``describe`` answer.
 
     Parameters
@@ -248,20 +253,29 @@ def change_record(change, volume=True, pose="none", bbox=False):
         ``VLMCD.ANSWER_BBOX``: add ``bbox_before`` (moved and removed objects seen before)
         and ``bbox_after`` (moved and added objects seen after), each the world axis-aligned
         box ``{"center": [x, y, z], "size": [dx, dy, dz]}`` in metres.
+    center : str
+        ``VLMCD.ANSWER_CENTER``: add ``bbox_center``, one ``[x, y, z]`` point in metres in the
+        point cloud's world frame, in the state ``CENTER_STATE`` gives the action (before for
+        removed and moved objects, after for added ones) and only when the object is seen in
+        it. ``obb``: the centre of the object-frame (oriented) box; ``aabb``: the centre of the
+        world axis-aligned box. ``none`` leaves it out.
 
     Returns
     -------
     dict
         ``action`` (``moved`` / ``added`` / ``removed``), ``class``, ``volume_m3`` (when
         ``volume`` and the index knows the object's size), and ``distance_m`` when
-        ``has_distance``, then ``rotation_deg`` and ``final_pose`` per ``pose``, then the
-        boxes per ``bbox``.
+        ``has_distance``, then ``rotation_deg`` and ``final_pose`` per ``pose``, then
+        ``bbox_center`` per ``center``, then the boxes per ``bbox``.
 
     Raises
     ------
     KeyError
-        ``volume`` is set but the index was built without object sizes, or ``pose`` is set
-        but it was built without move poses.
+        ``volume`` is set but the index was built without object sizes, ``pose`` is set
+        but it was built without move poses, or ``center`` is ``obb`` but it was built
+        without oriented-box centres.
+    ValueError
+        ``center`` is not one of ``CENTERS``.
     """
     rec = {"action": PAST[change["action"]], "class": change["category"]}
     if volume:
@@ -280,6 +294,18 @@ def change_record(change, volume=True, pose="none", bbox=False):
                 rec["final_pose"] = {
                     "translation_m": [round(float(x), POSE_DECIMALS) + 0.0 for x in change["delta_xyz_m"]],  # + 0.0: no -0.0
                     "yaw_deg": change["delta_yaw_deg"]}
+    if center != "none":
+        if center not in CENTER_FIELD:
+            raise ValueError(f"unknown VLMCD.ANSWER_CENTER {center!r}; expected one of {CENTERS}")
+        state = CENTER_STATE[change["action"]]
+        field = CENTER_FIELD[center].format(state)
+        if field not in change:
+            raise KeyError(NO_OBB_CENTERS if center == "obb" else
+                           "index.json has no box centres (center_before / center_after); rebuild it with "
+                           "`python datasets/dataset_preparation/vlm_cd/prepare_vlm_cd.py`")
+        point = change[field]
+        if point and change.get(f"seen_{state}", True):
+            rec["bbox_center"] = [round(float(x), POSE_DECIMALS) + 0.0 for x in point]  # + 0.0: no -0.0
     if bbox:
         if "aabb_extent_before" not in change:
             raise KeyError(NO_POSES)
@@ -311,7 +337,7 @@ INPUT_MODES = ("3d", "2d")
 def question(task, state_encoding="time", answer_format="json", 
              input_mode="3d", n_frames=None, same_views=True, 
              order="size", volume=True, order_in_prompt=True, 
-             pose="none", bbox=False, *, single_view=False):
+             pose="none", bbox=False, *, single_view=False, center="none"):
     """The prompt for a task.
 
     How the two scans reach the model depends on ``VLMCD.STATE_ENCODING`` (see
@@ -356,6 +382,9 @@ def question(task, state_encoding="time", answer_format="json",
         The after scan is a few camera views of the room, compared with a map
         (``VLMCD.AFTER_FRAMES > 0``, the ``qwen3d_points_dist`` run); needs
         ``state_encoding="time"``. Keyword-only, after the flags of the other runs.
+    center : str
+        ``VLMCD.ANSWER_CENTER``; with anything but ``none`` a ``json`` ``describe`` prompt also
+        asks for ``bbox_center``. Keyword-only.
 
     Returns
     -------
@@ -402,6 +431,12 @@ def question(task, state_encoding="time", answer_format="json",
                        'original pose: {"translation_m": [dx, dy, dz], the shift in metres '
                        'along the x, y and z axes of the point cloud, "yaw_deg": the turn '
                        'about the vertical z axis in degrees, counter-clockwise seen from above}')
+        if center != "none":
+            if center not in CENTERS:
+                raise ValueError(f"unknown VLMCD.ANSWER_CENTER {center!r}; expected one of {CENTERS}")
+            fields += (', "bbox_center": the centre of its bounding box, [x, y, z] in metres in the '
+                       'coordinates of the point cloud: before the change for a moved or removed '
+                       'object, after the change for an added object')
         if bbox:
             fields += (', "bbox_before": for a moved or removed object, its axis-aligned bounding box '
                        'before the change, {"center": [x, y, z], "size": [dx, dy, dz]} in metres in '
@@ -428,6 +463,9 @@ def question(task, state_encoding="time", answer_format="json",
 ORDERS = ("size", "dataset")
 NO_POSES = ("index.json has no move poses; rebuild it with `python "
             "datasets/dataset_preparation/vlm_cd/prepare_vlm_cd.py` or set VLMCD.ANSWER_POSE none")
+NO_OBB_CENTERS = ("index.json has no oriented-box centres (obb_center_before / obb_center_after); rebuild "
+                  "it with `python datasets/dataset_preparation/vlm_cd/prepare_vlm_cd.py` (add `--displacement "
+                  "origin` to keep the current distance_m values) or set VLMCD.ANSWER_CENTER aabb")
 NO_SIZES = ("index.json has no object sizes; rebuild it with `python vlm_cd/prepare_vlm_cd.py` "
             "(pyarrow >= 26, e.g. `sbatch vlm_cd/prepare_vlm_cd_slurm.sh`)")
 
@@ -464,7 +502,7 @@ def order_changes(changes, order="size"):
 
 
 def answer(task, changes, order="size", answer_format="json", volume=True,
-           pose="none", bbox=False):
+           pose="none", bbox=False, center="none"):
     """The target answer for a task.
 
     Parameters
@@ -483,6 +521,8 @@ def answer(task, changes, order="size", answer_format="json", volume=True,
         ``VLMCD.ANSWER_POSE``, see ``change_record``.
     bbox : bool
         ``VLMCD.ANSWER_BBOX``, see ``change_record``.
+    center : str
+        ``VLMCD.ANSWER_CENTER``, see ``change_record``.
 
     Returns
     -------
@@ -492,7 +532,7 @@ def answer(task, changes, order="size", answer_format="json", volume=True,
         raise ValueError(f"unknown VLMCD.ANSWER_FORMAT {answer_format!r}; expected one of {ANSWER_FORMATS}")
     if answer_format == "json":
         if task == "describe":
-            return _json([change_record(c, volume, pose, bbox) for c in order_changes(changes, order)])
+            return _json([change_record(c, volume, pose, bbox, center) for c in order_changes(changes, order)])
         if task == "count":
             n = Counter(c["action"] for c in changes)
             return _json({PAST[a]: n[a] for a in ACTIONS})
@@ -556,6 +596,15 @@ def _box(b):
     return tuple(vals) if len(vals) == 6 and all(math.isfinite(v) for v in vals) else None
 
 
+def _point(p):
+    """``(x, y, z)`` of a ``[x, y, z]`` list, or None when malformed."""
+    try:
+        vals = [float(x) for x in p]
+    except (TypeError, ValueError):
+        return None
+    return tuple(vals) if len(vals) == 3 and all(math.isfinite(v) for v in vals) else None
+
+
 def _pose(obj):
     """``(dx, dy, dz, yaw_deg)`` of ``obj["final_pose"]``, or None when missing or malformed."""
     fp = obj.get("final_pose")
@@ -583,8 +632,9 @@ def parse_describe_entries(text):
         ``action`` (``move`` / ``add`` / ``remove``), ``category``, and ``distance_m``,
         ``volume_m3`` and ``rotation_deg`` as floats, or None when not given or not a number
         (``text`` answers never give a volume), and ``pose``: ``(dx, dy, dz, yaw_deg)`` of a
-        ``final_pose``, or None, and ``bbox_before`` / ``bbox_after``: ``(cx, cy, cz, dx, dy, dz)``
-        or None. Entries with an unknown action are skipped.
+        ``final_pose``, or None, ``bbox_before`` / ``bbox_after``: ``(cx, cy, cz, dx, dy, dz)``
+        or None, and ``center``: ``(x, y, z)`` of a ``bbox_center``, or None. Entries with an
+        unknown action are skipped.
     """
     out = []
     if text.lstrip().startswith(("[", "{")):
@@ -596,7 +646,8 @@ def parse_describe_entries(text):
                         "distance_m": _number(obj, "distance_m"), "volume_m3": _number(obj, "volume_m3"),
                         "rotation_deg": _number(obj, "rotation_deg"), "pose": _pose(obj),
                         "bbox_before": _box(obj.get("bbox_before")),
-                        "bbox_after": _box(obj.get("bbox_after"))})
+                        "bbox_after": _box(obj.get("bbox_after")),
+                        "center": _point(obj.get("bbox_center"))})
         return out
     for clause in text.lower().split(";"):
         m = re.match(r"\s*(moved|added|removed)\s+(?:the|a|an)?\s*([a-z][a-z0-9]*)", clause)
@@ -604,7 +655,8 @@ def parse_describe_entries(text):
             d = re.search(r"\bby\s+(\d+(?:\.\d*)?)\s*m\b", clause)
             out.append({"action": PRESENT[m.group(1)], "category": m.group(2),
                         "distance_m": float(d.group(1)) if d else None, "volume_m3": None,
-                        "rotation_deg": None, "pose": None, "bbox_before": None, "bbox_after": None})
+                        "rotation_deg": None, "pose": None, "bbox_before": None, "bbox_after": None,
+                        "center": None})
     return out
 
 

@@ -20,6 +20,10 @@ Metric groups (``describe``):
   error of its translation (metres, Euclidean) and yaw (degrees, wrapped to 180).
 - **boxes** (``bbox_*``, ``VLMCD.ANSWER_BBOX``): per state, true boxes of the same action and class
   paired with predicted ones by centre distance; centre error in metres and 3D IoU.
+- **box centres** (``center_*``, ``VLMCD.ANSWER_CENTER``): each entry's ``bbox_center`` (before the
+  change for moved and removed objects, after it for added ones), paired with predicted ones of
+  the same action and class by distance; error in metres, and precision / recall / F1 at
+  ``DIST_THRESHOLDS`` metres as for distances.
 - **volumes** (``volume_*``): for every true entry with a ``volume_m3`` (``VLMCD.ANSWER_VOLUME``),
   paired with predicted entries of the same action and class. Volumes span five orders of
   magnitude, so errors are in log10 units or as ratios.
@@ -379,6 +383,61 @@ def bbox_summary(errs, ious, n_gt, n_missing):
     }
 
 
+def center_pairs(pr, gr):
+    """Pair predicted and true ``bbox_center`` points within each ``(action, class)``.
+
+    Each entry has one centre (``vlm_cd.CENTER_STATE`` picks its state from the action), so,
+    unlike ``bbox_pairs``, there is no per-state loop. Inside a group, predicted entries that
+    give a centre and true entries that have one are paired one to one, minimising the total
+    distance (``scipy.optimize.linear_sum_assignment``).
+
+    Parameters
+    ----------
+    pr, gr : list of dict
+        ``vlm_cd.parse_describe_entries`` output.
+
+    Returns
+    -------
+    tuple
+        ``(errors, n_pred, n_gt, n_missing)``: ``(action, distance)`` per pair, in metres;
+        predicted entries that give a centre (any class); true entries that have one; and of
+        those, ones a predicted entry of the group could have matched but which gave no centre.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    errs, n_missing = [], 0
+    n_pred = sum(e.get("center") is not None for e in pr)
+    n_gt = sum(e.get("center") is not None for e in gr)
+    for grp in {(e["action"], e["category"]) for e in gr if e.get("center")}:
+        g = [e["center"] for e in gr if (e["action"], e["category"]) == grp and e.get("center")]
+        p_all = [e for e in pr if (e["action"], e["category"]) == grp]
+        p = [e["center"] for e in p_all if e.get("center")]
+        if p:
+            cost = np.array([[np.linalg.norm(np.subtract(a, b)) for b in g] for a in p])
+            for r, c in zip(*linear_sum_assignment(cost)):
+                errs.append((grp[0], float(cost[r, c])))
+        n_missing += max(0, min(len(g), len(p_all)) - len(p))
+    return errs, n_pred, n_gt, n_missing
+
+
+def center_summary(errs, n_pred, n_gt, n_missing):
+    """``center_*`` keys from the accumulated ``center_pairs``."""
+    out = threshold_prf([e for _, e in errs], n_pred, n_gt, DIST_THRESHOLDS, "center", "m")
+    if not n_gt:
+        return out
+    e = np.array([x for _, x in errs]) if errs else np.array([np.nan])
+    out.update({"center_mae_m": float(np.mean(e)), "center_medae_m": float(np.median(e))})
+    for t in DIST_THRESHOLDS:
+        out[f"center_acc_{t}m"] = float(np.mean(e <= t)) if errs else 0.0
+    for a in vlm_cd.ACTIONS:  # moved / removed: the before centre; added: the after centre
+        ea = [x for act, x in errs if act == a]
+        if ea:
+            out[f"center_{a}_mae_m"] = float(np.mean(ea))
+    out["center_pairs"] = float(len(errs))
+    out["center_missing"] = float(n_missing)
+    return out
+
+
 def volume_metrics(pairs, n_gt, n_missing):
     """``volume_*`` keys from ``match_values(..., "volume_m3", log=True)``."""
     if not n_gt:
@@ -425,6 +484,7 @@ def describe_metrics(res, order="size"):
     )
     pose_errs, pose_gt, pose_missing = [], 0, 0
     box_e, box_i, box_gt, box_missing = [], [], 0, 0
+    ctr_e, ctr_pred, ctr_gt, ctr_missing = [], 0, 0, 0
     n_json = n_trunc = 0
     json_task = False
     n_grouped = n_ordered_preds = n_conc = n_pairs = n_exact = n_exact_preds = (
@@ -467,6 +527,8 @@ def describe_metrics(res, order="size"):
             box_gt + bg,
             box_missing + bm,
         )
+        ce, cp, cg, cm = center_pairs(pr, gr)
+        ctr_e, ctr_pred, ctr_gt, ctr_missing = ctr_e + ce, ctr_pred + cp, ctr_gt + cg, ctr_missing + cm
         if vlm_cd.is_json_answer(answers[0]):
             json_task = True
             n_json += vlm_cd.is_json_answer(pred)
@@ -496,6 +558,7 @@ def describe_metrics(res, order="size"):
     out.update(rotation_metrics(*rot, n_pred=n_pred_rot))
     out.update(pose_summary(pose_errs, pose_gt, pose_missing))
     out.update(bbox_summary(box_e, box_i, box_gt, box_missing))
+    out.update(center_summary(ctr_e, ctr_pred, ctr_gt, ctr_missing))
     out.update(volume_metrics(*vol))
     if n_ordered_preds:
         out["order_grouped"] = n_grouped / n_ordered_preds
@@ -578,6 +641,15 @@ def vlmcd_metrics(dataset_name, res, order="size"):
         - ``move_rot_*`` (``VLMCD.ANSWER_POSE`` orient / finalpose): ``mae_deg``, ``medae_deg``,
           ``acc_<t>deg`` (``ROT_THRESHOLDS``), and ``precision`` / ``recall`` / ``f1_<t>deg``
           (``ROT_F1_THRESHOLDS``) over moves that come with a ``rotation_deg``, as for distances.
+        - ``bbox_*`` (``VLMCD.ANSWER_BBOX``), per state over true boxes paired by centre
+          distance (``bbox_pairs``): ``center_mae_m`` / ``center_medae_m`` (centre error),
+          ``iou_mean``, ``iou_acc_0.25`` / ``0.5``, ``pairs``, ``missing``.
+        - ``center_*`` (``VLMCD.ANSWER_CENTER``), over true entries with a ``bbox_center``, paired
+          with predicted entries of the same action and class (``center_pairs``): ``mae_m``,
+          ``medae_m``, ``acc_<t>m``, ``<action>_mae_m`` (move / remove: before centre; add:
+          after centre), ``precision`` / ``recall`` / ``f1_<t>m`` (``DIST_THRESHOLDS``; hit =
+          pair within t m, over the ``center_pred`` predicted / ``center_gt`` true entries that
+          give a centre), ``pairs``, ``missing``.
         - ``volume_*``, over true entries with a volume, paired with predicted entries of
           the same action and class: ``mae_log10`` / ``medae_log10`` / ``rmse_log10``
           (error in orders of magnitude), ``bias_log10`` (> 0 overestimates),
