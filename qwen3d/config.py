@@ -295,6 +295,8 @@ def add_maskformer2_video_config(cfg):
     cfg.USE_VIZTRACER = False
     cfg.DATALOADER.PIN_MEMORY = False
     cfg.DATALOADER.PREFETCH_FACTOR = 2
+    # CountBalancedSampler: P(count c) ~ n_c ** (1 - alpha); 0 = natural, 0.5 = square root, 1 = uniform over counts
+    cfg.DATALOADER.COUNT_BALANCE_ALPHA = 1.0
     cfg.POINT_PROMPT = False
     cfg.MULTI_POINT_PROMPT = None
     cfg.TREAT_FORCE_DECODER_3D_AS_2D = False
