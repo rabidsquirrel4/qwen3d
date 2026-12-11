@@ -29,7 +29,8 @@ Tasks:
     the object's origin travelled, from the dataset's ``displacement_meters``) is given
     only for moved objects seen in both scans, the only ones whose distance the model can
     measure. With ``text`` it is one clause per change, e.g. ``moved the vase on the
-    diningtable by 6.4 m; removed the statue from the shelfmesh``.
+    diningtable by 6.40 m; removed the statue from the shelfmesh`` (distances in
+    ``DISTANCE_DECIMALS`` decimals, the same as ``distance_m``).
 ``count``
     "How many objects were moved, added and removed?" e.g. ``{"moved":7,"added":1,"removed":1}``
     (``json``) or ``7 moved, 1 added, 1 removed`` (``text``).
@@ -195,7 +196,7 @@ def change_clause(change):
         if surf:
             text += f" on the {surf}"
         if change.get("displacement_m") is not None:
-            text += f" by {change['displacement_m']:.1f} m"
+            text += f" by {change['displacement_m']:.{DISTANCE_DECIMALS}f} m"
         return text
     if change["action"] == "add":
         return f"added a {cat}" + (f" on the {surf}" if surf else "")
