@@ -477,11 +477,13 @@ def backprojector_dataloader(
     return multi_scale_xyz, scannet_pc, new_xyz
 
 
-def multiscsale_voxelize(multi_scale_xyz, voxel_size):
+def multiscsale_voxelize(multi_scale_xyz, voxel_size, view_states=None):
     """
     Inputs:
         multi_scale_xyz: list of tensors [B, V, H, W, 3]
         voxel_size: list of floats of len multi_scale_xyz
+        view_states: optional long tensor [B, V], a state (scan) id per view; points of
+            different states then never share a voxel (see voxelization)
 
     Outputs:
         N=V*H*W
@@ -494,7 +496,8 @@ def multiscsale_voxelize(multi_scale_xyz, voxel_size):
     for i, xyz in enumerate(multi_scale_xyz):
         B, V, H, W, _ = xyz.shape
         xyz = xyz.reshape(B, V * H * W, 3)
-        point_to_voxel = voxelization(xyz, voxel_size[i])
+        state = None if view_states is None else view_states.repeat_interleave(H * W, dim=1)
+        point_to_voxel = voxelization(xyz, voxel_size[i], state)
         multi_scale_p2v.append(point_to_voxel)
     return multi_scale_p2v
 
@@ -514,11 +517,14 @@ def ravel_hash_vec(arr):
     keys += arr[..., -1]
     return keys
 
-def voxelization(xyz, voxel_size):
+def voxelization(xyz, voxel_size, state=None):
     """
     Inputs:
         xyz: tensor [B, N, 3]
         voxel_size: float
+        state: optional long tensor [B, N], a state id per point; voxels are then keyed on
+            (state, x, y, z), so the voxel ids run state by state, each state's voxels in
+            the same (x, y, z) order as without it
     Outputs:
         point_to_voxel_all: tensor [B, N], is the mapping from original point cloud to voxel
     """
@@ -526,6 +532,8 @@ def voxelization(xyz, voxel_size):
     xyz = xyz / voxel_size
     xyz = torch.round(xyz).long()
     xyz = xyz - xyz.min(1, keepdim=True)[0]
+    if state is not None:
+        xyz = torch.cat([state.to(xyz)[..., None], xyz], -1)
 
     keys = ravel_hash_vec(xyz)
 

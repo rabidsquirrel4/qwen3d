@@ -483,6 +483,13 @@ def add_maskformer2_video_config(cfg):
     # (the offset then only keeps the scans out of each other's voxels and is removed after pooling).
     # "offset": one block, the after scan left shifted by AFTER_OFFSET (the original setup).
     cfg.VLMCD.STATE_ENCODING = "time"
+    # With STATE_ENCODING "time" and VOXEL_POINT_ENCODER off: keep the scans apart by keying the
+    # voxels on (scan, x, y, z) instead of shifting the after cameras; AFTER_OFFSET is then unused.
+    # False keeps the shift (the points pathway and "offset" always shift), which the vlmcd10k
+    # runs started 2026-12-14 use: the 1000 m shift rounds the after points to float32 at x+1000,
+    # so a few after points per sample fall in a neighbouring 5 cm voxel versus the state key.
+    # TODO: after the current runs finish, flip the default to True.
+    cfg.VLMCD.STATE_VOXEL_KEY = False
     cfg.VLMCD.ONLY_VISIBLE_CHANGES = True  # answers list only changes seen in the chosen frames
     cfg.VLMCD.MIN_VISIBLE_PIXELS = 20    # pixels (at 256 px) for a change to count as seen
     # With ONLY_VISIBLE_CHANGES, a moved object is kept only when it is seen both before (old
