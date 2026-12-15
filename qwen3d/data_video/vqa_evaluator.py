@@ -56,7 +56,11 @@ class VQAEvaluator(DatasetEvaluator):
         self.num_viz = 0
         self.results = []
         self.vlmcd_records = []
-        self.metric2scorer = {'cider': Cider(), 'bleu': Bleu(), 'meteor': Meteor(), 'rouge': Rouge()}
+        # vlmcd answers are long JSON lists scored by vlmcd_metrics; caption metrics mean nothing there,
+        # and METEOR's Java subprocess deadlocks on very long answers (looping generations), which
+        # hung training jobs after a periodic eval. So no caption scorers for vlmcd datasets.
+        self.metric2scorer = {} if dataset_name.startswith('vlmcd_') else \
+            {'cider': Cider(), 'bleu': Bleu(), 'meteor': Meteor(), 'rouge': Rouge()}
 
         self.evaluate_detection = evaluate_detection
         print(f"evaluates grounding: {self.evaluate_detection}")
@@ -224,8 +228,9 @@ class VQAEvaluator(DatasetEvaluator):
             gts[i] = [{'caption': ans} for ans in res[i][1]]
         
 
-        gts = tokenizer.tokenize(gts)
-        preds = tokenizer.tokenize(preds)
+        if self.metric2scorer:
+            gts = tokenizer.tokenize(gts)
+            preds = tokenizer.tokenize(preds)
 
         eval_results['exact_match'] = exact_matches / len(res)
         print(f'exact match: {np.round(exact_matches / len(res), 4)}, ')
