@@ -477,11 +477,14 @@ def backprojector_dataloader(
     return multi_scale_xyz, scannet_pc, new_xyz
 
 
-def multiscsale_voxelize(multi_scale_xyz, voxel_size):
+def multiscsale_voxelize(multi_scale_xyz, voxel_size, view_states=None):
     """
     Inputs:
         multi_scale_xyz: list of tensors [B, V, H, W, 3]
         voxel_size: list of floats of len multi_scale_xyz
+        view_states: optional LongTensor [V], the scan of every view (vlmcd: 0 before,
+            1 after). Points of different scans then never share a voxel, even where the
+            scans overlap in space (see ``voxelization``).
 
     Outputs:
         N=V*H*W
@@ -494,7 +497,13 @@ def multiscsale_voxelize(multi_scale_xyz, voxel_size):
     for i, xyz in enumerate(multi_scale_xyz):
         B, V, H, W, _ = xyz.shape
         xyz = xyz.reshape(B, V * H * W, 3)
-        point_to_voxel = voxelization(xyz, voxel_size[i])
+        point_state = None
+        if view_states is not None:
+            view_states = torch.as_tensor(view_states, dtype=torch.long, device=xyz.device)
+            assert view_states.numel() == V, (view_states.numel(), V)
+            # Points are view-major (view, row, col), so each view's scan repeats H * W times.
+            point_state = view_states.repeat_interleave(H * W).unsqueeze(0).expand(B, -1)
+        point_to_voxel = voxelization(xyz, voxel_size[i], point_state=point_state)
         multi_scale_p2v.append(point_to_voxel)
     return multi_scale_p2v
 
@@ -514,17 +523,23 @@ def ravel_hash_vec(arr):
     keys += arr[..., -1]
     return keys
 
-def voxelization(xyz, voxel_size):
+def voxelization(xyz, voxel_size, point_state=None):
     """
     Inputs:
         xyz: tensor [B, N, 3]
         voxel_size: float
+        point_state: optional LongTensor [B, N], the scan of every point. It becomes the most
+            significant column of the voxel key, so a voxel never holds points of two scans
+            and voxel ids run scan by scan, each scan in (x, y, z) cell order.
     Outputs:
         point_to_voxel_all: tensor [B, N], is the mapping from original point cloud to voxel
     """
     B, N, _ = xyz.shape
     xyz = xyz / voxel_size
     xyz = torch.round(xyz).long()
+    if point_state is not None:
+        assert point_state.shape == (B, N), (tuple(point_state.shape), (B, N))
+        xyz = torch.cat([point_state.to(xyz).unsqueeze(-1), xyz], dim=-1)
     xyz = xyz - xyz.min(1, keepdim=True)[0]
 
     keys = ravel_hash_vec(xyz)

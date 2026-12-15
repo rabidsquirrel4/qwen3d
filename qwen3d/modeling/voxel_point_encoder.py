@@ -95,8 +95,9 @@ class VoxelPointEncoder(nn.Module):
         Parameters
         ----------
         voxel_xyz : torch.Tensor
-            ``(N, 3)`` voxel centres, in the coordinates that were voxelized (the after scan
-            still shifted), so ``round(xyz / voxel_size)`` is each voxel's cell.
+            ``(N, 3)`` voxel centres, in the coordinates that were voxelized (the scene's true
+            coordinates), so ``round(xyz / voxel_size)`` is each voxel's cell. The cells must be
+            unique: one scan's voxels only (``check_flags`` requires ``MAP_SOURCE points``).
         points_xyz : torch.Tensor
             ``(P, 3)`` raw points, same coordinates.
         points_rgb : torch.Tensor

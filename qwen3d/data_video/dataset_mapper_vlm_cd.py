@@ -8,13 +8,11 @@ One sample is one example (room + its changes) and one question (see
    downloaded), retrying on network errors;
 2. picks ``cfg.VLMCD.FRAMES_PER_STATE`` frames per state (stratified random in training,
    evenly spaced at eval), by default the same camera views in both states;
-3. shifts the **after** cameras by ``cfg.VLMCD.AFTER_OFFSET`` metres along +x, so the two
-   states back-project into two disjoint copies of the room and never share a voxel when
-   Qwen-3D pools all frames. With ``VLMCD.STATE_ENCODING time`` (default) the model then
-   removes the shift and feeds each state as its own ``<|vision_start|>`` block at the
-   room's true coordinates, the blocks told apart by their RoPE time position (the sample
-   carries ``view_states`` and ``state_shift`` for this). With ``offset`` the shifted
-   copies go to the LLM as one block;
+3. back-projects both states at the scene's true coordinates (no camera shift) and tags
+   every view with its scan (``view_states``, ``num_scans``). Qwen-3D voxelizes each scan on
+   its own (the scan is part of the voxel key, ``backproject.voxelization``), so the states
+   never share a voxel, and feeds each state as its own ``<|vision_start|>`` block, the blocks
+   told apart by their RoPE time position (``VLMCD.STATE_ENCODING time``);
 4. optionally upsamples the 256 px frames to ``cfg.VLMCD.IMAGE_SIZE`` (more ViT tokens per
    frame), adjusting the intrinsics;
 5. builds the answer from the changes visible in the chosen frames, back-projects depth
@@ -39,7 +37,7 @@ import torch
 from PIL import Image
 
 from .data_utils import get_multiview_xyz, qwen_preprocess_frames
-from .datasets.vlm_cd import ACTIONS, CENTERS, answer, dataset_task, load_index, question
+from .datasets.vlm_cd import ACTIONS, CENTERS, STATE_ENCODINGS, answer, dataset_task, load_index, question
 
 logger = logging.getLogger(__name__)
 
@@ -341,6 +339,7 @@ def check_flags(cfg):
     The launchers in ``train_utils/`` pin one combination each (``README.md``, "Reproducing and
     validating runs"): RGB-D runs use ``AFTER_FRAMES 0``, ``MAP_SOURCE frames`` and no voxel point
     encoder; ``qwen3d_points_dist`` uses ``AFTER_FRAMES 1``, ``MAP_SOURCE points`` and the encoder.
+    Every run uses ``STATE_ENCODING time`` (one block per scan, no camera shift).
 
     Parameters
     ----------
@@ -360,8 +359,14 @@ def check_flags(cfg):
     if vc.INPUT_MODE == "2d" and (single_view or cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.INPUT_MODE 2d uses plain RGB frames: set VLMCD.AFTER_FRAMES 0, "
                          "VLMCD.MAP_SOURCE frames and VOXEL_POINT_ENCODER.ENABLED False")
-    if single_view and vc.STATE_ENCODING != "time":
-        raise ValueError("VLMCD.AFTER_FRAMES > 0 needs VLMCD.STATE_ENCODING time")
+    if vc.STATE_ENCODING not in STATE_ENCODINGS:
+        raise ValueError(f"unknown VLMCD.STATE_ENCODING {vc.STATE_ENCODING!r}; expected one of {STATE_ENCODINGS} "
+                         "(\"offset\", one block with the after scan shifted along x, was removed: no "
+                         "pathway shifts cameras any more)")
+    if cfg.VOXEL_POINT_ENCODER.ENABLED and vc.MAP_SOURCE != "points":
+        # The encoder finds each raw point's voxel by its cell alone; with the before and after
+        # frames both voxelized at true coordinates, two voxels (one per scan) share a cell.
+        raise ValueError("VOXEL_POINT_ENCODER.ENABLED needs VLMCD.MAP_SOURCE points (no before frames)")
     if vc.ANSWER_CENTER not in CENTERS:
         raise ValueError(f"unknown VLMCD.ANSWER_CENTER {vc.ANSWER_CENTER!r}; expected one of {CENTERS}")
     if single_view and (vc.ANSWER_POSE != "none" or vc.ANSWER_BBOX or vc.ANSWER_CENTER != "none"):
@@ -572,8 +577,8 @@ class VlmCdDatasetMapper:
         The before voxels get the dataset's before point cloud; the after voxels get the
         full-resolution back-projection of the after frames' depth, so both carry geometry
         finer than the image features. Only points in occupied voxel cells are kept, at most
-        ``POINTS_PER_VOXEL`` per cell. The after points keep the ``AFTER_OFFSET`` shift of
-        the after cameras, so they fall in the after scan's voxels.
+        ``POINTS_PER_VOXEL`` per cell. All points are at the scene's true coordinates, like
+        the voxels.
 
         Parameters
         ----------
@@ -583,7 +588,7 @@ class VlmCdDatasetMapper:
         multi_scale_xyz : list of torch.Tensor
             From ``get_multiview_xyz``; index 1 is the grid that Qwen-3D voxelizes.
         original_xyz : torch.Tensor
-            ``(V, H, W, 3)`` full-resolution back-projection (after views shifted).
+            ``(V, H, W, 3)`` full-resolution back-projection.
         depths : list of torch.Tensor
             ``(H, W)`` metres; 0 where invalid.
         images : list of torch.Tensor
@@ -780,8 +785,6 @@ class VlmCdDatasetMapper:
         if mode_2d:
             return self.sample_2d(dataset_dict, fr, before_ids, after_ids, changes, prompt, target, size)
         K = torch.from_numpy(self.intrinsics(rec, size / native))
-        shift = np.eye(4, dtype=np.float32)
-        shift[0, 3] = self.vc.AFTER_OFFSET
 
         images, depths, poses, intrinsics = [], [], [], []
         for state in STATES:
@@ -791,8 +794,6 @@ class VlmCdDatasetMapper:
                     depth[depth > self.cfg.IGNORE_DEPTH_MAX] = 0.0
                 rgb, depth = self.resize(fr[f"rgb_{state}"][v], depth, size)
                 pose = fr[f"c2w_{state}"][v]
-                if state == "after":
-                    pose = shift @ pose
                 images.append(torch.as_tensor(np.ascontiguousarray(rgb.transpose(2, 0, 1))))
                 depths.append(torch.as_tensor(np.ascontiguousarray(depth)))
                 poses.append(torch.from_numpy(np.ascontiguousarray(pose)).float())
@@ -844,14 +845,14 @@ class VlmCdDatasetMapper:
                     return None
                 raise
 
-        # STATE_ENCODING time: tell the model which views belong to which scan and how far
-        # each scan was shifted, so it can pool them apart, undo the shift and give each
-        # scan its own <|vision_start|> block (Qwen3D.group_voxels_by_state).
+        # STATE_ENCODING time: tell the model which views belong to which scan, so it voxelizes
+        # the scans apart and gives each its own <|vision_start|> block
+        # (Qwen3D.load_3d_data / group_voxels_by_state).
         state_info = {}
         if self.vc.STATE_ENCODING == "time":
             state_info = {
                 "view_states": [i for i, s in enumerate(STATES) for _ in fr[f"rgb_{s}"]],
-                "state_shift": [[0.0, 0.0, 0.0], [float(self.vc.AFTER_OFFSET), 0.0, 0.0]],
+                "num_scans": len(STATES),
             }
 
         return {

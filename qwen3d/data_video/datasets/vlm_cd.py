@@ -330,7 +330,9 @@ def _json(obj):
     return _EXPONENT_NUMBER.sub(lambda m: format(Decimal(m.group(1)), "f"), text)
 
 
-STATE_ENCODINGS = ("time", "offset")
+# "time": one point-cloud block per scan at true coordinates, told apart by RoPE time. The old
+# "offset" (one block, after scan shifted along x) was removed with the camera shift.
+STATE_ENCODINGS = ("time",)
 INPUT_MODES = ("3d", "2d")
 
 
@@ -346,8 +348,6 @@ def question(task, state_encoding="time", answer_format="json",
     ``time``
         two point clouds, each in its own ``<|vision_start|>...<|vision_end|>`` block, before
         first, both at the room's true coordinates and told apart by their time position.
-    ``offset``
-        one point cloud holding the room twice, the after scan shifted along +x.
 
     Parameters
     ----------
@@ -413,9 +413,6 @@ def question(task, state_encoding="time", answer_format="json",
     elif state_encoding == "time":
         intro = ("The two point clouds show the same room scanned twice: the first before "
                  "and the second after some objects changed. ")
-    elif state_encoding == "offset":
-        intro = ("The point cloud shows the same room scanned twice: first before and then "
-                 "after some objects changed; the after scan is shifted along the x axis. ")
     else:
         raise ValueError(f"unknown VLMCD.STATE_ENCODING {state_encoding!r}; expected one of {STATE_ENCODINGS}")
     if task == "describe" and answer_format == "json":

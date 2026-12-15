@@ -462,10 +462,12 @@ def add_maskformer2_video_config(cfg):
     cfg.VLMCD.FRAMES_PER_STATE = 16      # frames from each of the before / after walkthroughs (128 each)
     cfg.VLMCD.SAME_FRAMES = True         # use the same camera views for both states
     cfg.VLMCD.IMAGE_SIZE = 448           # upsample the 256 px frames (0 keeps 256: 81 instead of 256 tokens/frame)
-    cfg.VLMCD.AFTER_OFFSET = 20.0        # metres the after scan is shifted along +x (rooms are < 11 m)
-    # "time": two point-cloud blocks at true coordinates, told apart by their RoPE time position
-    # (the offset then only keeps the scans out of each other's voxels and is removed after pooling).
-    # "offset": one block, the after scan left shifted by AFTER_OFFSET (the original setup).
+    # Deprecated, ignored: the after cameras used to be shifted this far along +x so the scans
+    # never shared a voxel. Each scan is now voxelized on its own at true coordinates
+    # (backproject.voxelization with view_states). Kept so older config.yaml files still load.
+    cfg.VLMCD.AFTER_OFFSET = 20.0
+    # "time" (the only option): one point-cloud block per scan at true coordinates, told apart
+    # by their RoPE time position. "offset" (one block, after scan shifted) was removed.
     cfg.VLMCD.STATE_ENCODING = "time"
     cfg.VLMCD.ONLY_VISIBLE_CHANGES = True  # answers list only changes seen in the chosen frames
     cfg.VLMCD.MIN_VISIBLE_PIXELS = 20    # pixels (at 256 px) for a change to count as seen

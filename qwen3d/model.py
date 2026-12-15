@@ -389,8 +389,13 @@ class Qwen3D(nn.Module):
 
         voxel_size = self.cfg.INPUT.VOXEL_SIZE[::-1]
         if self.cfg.INPUT.VOXELIZE:
+            # Several scans of one scene (vlmcd before / after): voxelize each scan on its own,
+            # at true coordinates, so no voxel mixes scans (group_voxels_by_state checks it).
+            view_states = batched_inputs[0].get("view_states")
+            if view_states is not None:
+                assert bs == 1, "view_states (vlmcd) supports one sample per GPU"
             multiview_data["multi_scale_p2v"] = multiscsale_voxelize(
-                multiview_data["multi_scale_xyz"], voxel_size
+                multiview_data["multi_scale_xyz"], voxel_size, view_states=view_states
             )
         return valids, multiview_data
 
@@ -810,16 +815,15 @@ class Qwen3D(nn.Module):
     def group_voxels_by_state(self, batched_input, pointcloud, featurecloud, pixel_indices, point2voxel):
         """Split pooled voxels into one block per scan (vlmcd before / after).
 
-        The mapper shifts each scan's cameras by ``state_shift`` so no voxel mixes scans.
-        Here every voxel gets the scan of the views it came from, the shift is subtracted
-        so all scans sit at the room's true coordinates, and the voxels are grouped scan by
-        scan, ready to be spliced as consecutive ``<|vision_start|>`` blocks.
+        ``load_3d_data`` voxelizes each scan on its own (the scan is part of the voxel key), at
+        the scene's true coordinates, so no voxel mixes scans. Here every voxel gets the scan
+        of the views it came from and the voxels are grouped scan by scan, ready to be spliced
+        as consecutive ``<|vision_start|>`` blocks.
 
         Parameters
         ----------
         batched_input : dict
-            The sample; uses ``view_states`` (scan id per view, in image order) and
-            ``state_shift`` (``[num_states, 3]`` metres added to each scan's cameras).
+            The sample; uses ``view_states`` (scan id per view, in image order).
         pointcloud : Tensor [1, N, 3]
             Voxel centres.
         featurecloud : Tensor [1, N, F]
@@ -830,24 +834,22 @@ class Qwen3D(nn.Module):
         Returns
         -------
         tuple
-            ``pointcloud``, ``featurecloud``, ``pixel_indices``, ``point2voxel`` reordered
-            (and un-shifted), and ``voxel_state`` ``[1, N]``, sorted ascending.
+            ``pointcloud``, ``featurecloud``, ``pixel_indices``, ``point2voxel`` reordered,
+            and ``voxel_state`` ``[1, N]``, sorted ascending.
         """
         view_states = torch.as_tensor(batched_input["view_states"], dtype=torch.long, device=self.device)
-        shift = torch.as_tensor(batched_input["state_shift"], dtype=pointcloud.dtype, device=self.device)
         p2v = point2voxel[0]
         n_vox = pointcloud.shape[1]
         assert p2v.numel() % view_states.numel() == 0, (p2v.numel(), view_states.numel())
         point_state = view_states.repeat_interleave(p2v.numel() // view_states.numel())
         lo = scatter_min(point_state, p2v, dim=0, dim_size=n_vox)[0]
         hi = scatter_max(point_state, p2v, dim=0, dim_size=n_vox)[0]
-        assert torch.equal(lo, hi), "a voxel mixes points of two scans; raise VLMCD.AFTER_OFFSET"
+        assert torch.equal(lo, hi), "a voxel mixes points of two scans; voxelize with view_states"
         order = torch.argsort(lo, stable=True)
         inverse = torch.empty_like(order)
         inverse[order] = torch.arange(n_vox, device=order.device)
-        xyz = pointcloud[0] - shift[lo]
         return (
-            xyz[order].unsqueeze(0),
+            pointcloud[0][order].unsqueeze(0),
             featurecloud[0][order].unsqueeze(0),
             [pixel_indices[0][order]],
             inverse[p2v].unsqueeze(0),
@@ -860,10 +862,10 @@ class Qwen3D(nn.Module):
         Parameters
         ----------
         batched_inputs : list of dict
-            One sample, with ``voxel_points_xyz`` / ``voxel_points_rgb`` from the mapper (in the
-            voxelized coordinates: the after scan still shifted by ``state_shift``).
+            One sample, with ``voxel_points_xyz`` / ``voxel_points_rgb`` from the mapper (true
+            scene coordinates, like the voxels).
         pointcloud : Tensor [1, N, 3]
-            Voxel centres; un-shifted when ``voxel_state`` is given.
+            Voxel centres.
         featurecloud : Tensor [1, N, F]
         voxel_state : Tensor [1, N] or None
 
@@ -877,10 +879,6 @@ class Qwen3D(nn.Module):
             raise KeyError("VOXEL_POINT_ENCODER.ENABLED but the sample has no voxel_points_xyz "
                            "(only the vlmcd mapper provides them)")
         xyz = pointcloud[0].float()
-        if voxel_state is not None:
-            # Back to the coordinates that were voxelized, where the points' cells are.
-            shift = torch.as_tensor(sample["state_shift"], dtype=xyz.dtype, device=xyz.device)
-            xyz = xyz + shift[voxel_state[0]]
         offsets, stats = self.voxel_point_encoder(
             xyz,
             sample["voxel_points_xyz"].to(self.device, non_blocking=True),
@@ -1327,7 +1325,7 @@ class Qwen3D(nn.Module):
                 if voxel_state is not None:
                     # One <|vision_start|><|pointcloud_pad|><|vision_end|> block per scan.
                     block = "<|vision_start|><|pointcloud_pad|><|vision_end|>"
-                    template = template.replace(block, block * len(batched_inputs[i]["state_shift"]))
+                    template = template.replace(block, block * int(batched_inputs[i]["num_scans"]))
             else:
                 template = TEXT_INPUT_TRAIN_2D if self.training else TEXT_INPUT_GEN_2D
                 # should only run for 2d Qwen2.5 ablation:
@@ -1371,7 +1369,7 @@ class Qwen3D(nn.Module):
             # One placeholder per block: one, or one per scan when voxel_state is set (the
             # voxels are already grouped scan by scan, so block k takes the k-th group).
             if voxel_state is not None:
-                n_blocks = len(batched_inputs[0]["state_shift"])
+                n_blocks = int(batched_inputs[0]["num_scans"])
                 block_sizes = torch.bincount(voxel_state[0], minlength=n_blocks).tolist()
                 assert len(block_sizes) == n_blocks and min(block_sizes) > 0, (
                     f"every scan needs voxels; got {block_sizes}"
