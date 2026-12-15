@@ -10,13 +10,15 @@ One sample is one example (room + its changes) and one question (see
    camera path(s) and image columns the example needs;
 2. picks ``cfg.VLMCD.FRAMES_PER_STATE`` frames per state (stratified random in training,
    evenly spaced at eval), by default the same camera views in both states;
-3. shifts the **after** cameras by ``cfg.VLMCD.AFTER_OFFSET`` metres along +x, so the two
-   states back-project into two disjoint copies of the room and never share a voxel when
-   Qwen-3D pools all frames. With ``VLMCD.STATE_ENCODING time`` (default) the model then
-   removes the shift and feeds each state as its own ``<|vision_start|>`` block at the
-   room's true coordinates, the blocks told apart by their RoPE time position (the sample
-   carries ``view_states`` and ``state_shift`` for this). With ``offset`` the shifted
-   copies go to the LLM as one block;
+3. keeps the two states out of each other's voxels when Qwen-3D pools all frames. With
+   ``VLMCD.STATE_ENCODING time`` (default) the model feeds each state as its own
+   ``<|vision_start|>`` block at the room's true coordinates, the blocks told apart by their
+   RoPE time position (the sample carries ``view_states`` and ``state_shift`` for this); with
+   ``VLMCD.STATE_VOXEL_KEY`` (ignored when ``VOXEL_POINT_ENCODER.ENABLED``) the model keys
+   the voxels on the state (``state_voxel_key``) and the cameras stay put. Otherwise the
+   **after** cameras are shifted by ``cfg.VLMCD.AFTER_OFFSET`` metres along +x, so the states
+   back-project into two disjoint copies of the room; ``time`` removes the shift after
+   pooling, ``offset`` gives the shifted copies to the LLM as one block;
 4. optionally upsamples the 256 px frames to ``cfg.VLMCD.IMAGE_SIZE`` (more ViT tokens per
    frame), adjusting the intrinsics;
 5. builds the answer from the changes visible in the chosen frames, back-projects depth
@@ -1466,8 +1468,12 @@ class VlmCdDatasetMapper:
         if mode_2d:
             return self.sample_2d(dataset_dict, fr, before_ids, after_ids, changes, prompt, target, size)
         K = torch.from_numpy(self.intrinsics(rec, size / native))
+        # VLMCD.STATE_VOXEL_KEY: the model keys the voxels on the scan, so no shift is needed.
+        state_voxel_key = (self.vc.STATE_ENCODING == "time" and bool(self.vc.STATE_VOXEL_KEY)
+                           and not self.cfg.VOXEL_POINT_ENCODER.ENABLED)
+        after_offset = 0.0 if state_voxel_key else float(self.vc.AFTER_OFFSET)
         shift = np.eye(4, dtype=np.float32)
-        shift[0, 3] = self.vc.AFTER_OFFSET
+        shift[0, 3] = after_offset
 
         images, depths, poses, intrinsics = [], [], [], []
         for state in STATES:
@@ -1477,7 +1483,7 @@ class VlmCdDatasetMapper:
                     depth[depth > self.cfg.IGNORE_DEPTH_MAX] = 0.0
                 rgb, depth = self.resize(fr[f"rgb_{state}"][v], depth, size)
                 pose = fr[f"c2w_{state}"][v]
-                if state == "after":
+                if state == "after" and not state_voxel_key:
                     pose = shift @ pose
                 images.append(torch.as_tensor(np.ascontiguousarray(rgb.transpose(2, 0, 1))))
                 depths.append(torch.as_tensor(np.ascontiguousarray(depth)))
@@ -1531,14 +1537,17 @@ class VlmCdDatasetMapper:
                 raise
 
         # STATE_ENCODING time: tell the model which views belong to which scan and how far
-        # each scan was shifted, so it can pool them apart, undo the shift and give each
-        # scan its own <|vision_start|> block (Qwen3D.group_voxels_by_state).
+        # each scan was shifted (zero with STATE_VOXEL_KEY, which keys the voxels on the scan
+        # instead), so it can pool them apart, undo the shift and give each scan its own
+        # <|vision_start|> block (Qwen3D.load_3d_data, Qwen3D.group_voxels_by_state).
         state_info = {}
         if self.vc.STATE_ENCODING == "time":
             state_info = {
                 "view_states": [i for i, s in enumerate(STATES) for _ in fr[f"rgb_{s}"]],
-                "state_shift": [[0.0, 0.0, 0.0], [float(self.vc.AFTER_OFFSET), 0.0, 0.0]],
+                "state_shift": [[0.0, 0.0, 0.0], [after_offset, 0.0, 0.0]],
             }
+            if state_voxel_key:
+                state_info["state_voxel_key"] = True
 
         return {
             **self.common_fields(example_id, before_ids, after_ids, changes, prompt, target, num_views),

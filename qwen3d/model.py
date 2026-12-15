@@ -421,8 +421,15 @@ class Qwen3D(nn.Module):
 
         voxel_size = self.cfg.INPUT.VOXEL_SIZE[::-1]
         if self.cfg.INPUT.VOXELIZE:
+            # vlmcd VLMCD.STATE_VOXEL_KEY: the scans are not shifted apart, so key the voxels
+            # on each point's scan (view_states, as in group_voxels_by_state).
+            view_states = None
+            if batched_inputs[0].get("state_voxel_key", False):
+                view_states = torch.stack(
+                    [torch.as_tensor(b["view_states"], dtype=torch.long) for b in batched_inputs]
+                ).to(self.device)
             multiview_data["multi_scale_p2v"] = multiscsale_voxelize(
-                multiview_data["multi_scale_xyz"], voxel_size
+                multiview_data["multi_scale_xyz"], voxel_size, view_states
             )
         return valids, multiview_data
 
@@ -842,10 +849,11 @@ class Qwen3D(nn.Module):
     def group_voxels_by_state(self, batched_input, pointcloud, featurecloud, pixel_indices, point2voxel):
         """Split pooled voxels into one block per scan (vlmcd before / after).
 
-        The mapper shifts each scan's cameras by ``state_shift`` so no voxel mixes scans.
-        Here every voxel gets the scan of the views it came from, the shift is subtracted
-        so all scans sit at the room's true coordinates, and the voxels are grouped scan by
-        scan, ready to be spliced as consecutive ``<|vision_start|>`` blocks.
+        The mapper keeps the scans out of each other's voxels, either by keying the voxels on
+        the scan (``state_voxel_key``, ``state_shift`` all zero) or by shifting each scan's
+        cameras by ``state_shift``. Here every voxel gets the scan of the views it came from,
+        the shift is subtracted so all scans sit at the room's true coordinates, and the voxels
+        are grouped scan by scan, ready to be spliced as consecutive ``<|vision_start|>`` blocks.
 
         Parameters
         ----------
