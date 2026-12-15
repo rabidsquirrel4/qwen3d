@@ -534,13 +534,31 @@ def answer(task, changes, order="size", answer_format="json", volume=True,
     raise ValueError(task)
 
 
-def _json_objects(text):
-    """JSON objects in a model output, as dicts.
+def _json_object_spans(text):
+    """Top-level JSON objects in a model output: ``(start, end, obj)`` per ``{...}`` that parses.
 
     Each top-level ``{...}`` (nested objects such as ``final_pose`` and the boxes stay
     inside their entry) is parsed on its own, so an array cut off by the token limit, or
     wrapped in extra text, still yields its complete entries. Pieces of a cut-off entry
-    that parse alone (its nested objects) carry no ``action`` and are skipped by callers.
+    that parse alone (its nested objects) may not be dicts or carry no ``action``; callers
+    skip them.
+    """
+    dec, i = json.JSONDecoder(), 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return
+        try:
+            obj, j = dec.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        yield i, j, obj
+        i = j
+
+
+def _json_objects(text):
+    """JSON objects in a model output, as dicts (see ``_json_object_spans``).
 
     Parameters
     ----------
@@ -550,19 +568,7 @@ def _json_objects(text):
     -------
     list of dict
     """
-    out, dec, i = [], json.JSONDecoder(), 0
-    while True:
-        i = text.find("{", i)
-        if i < 0:
-            return out
-        try:
-            obj, j = dec.raw_decode(text, i)
-        except ValueError:
-            i += 1
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-        i = j
+    return [obj for _, _, obj in _json_object_spans(text) if isinstance(obj, dict)]
 
 
 def _number(obj, key):
@@ -596,6 +602,20 @@ def _pose(obj):
     return tuple(vals) if len(vals) == 4 and all(math.isfinite(v) for v in vals) else None
 
 
+def _translation(obj):
+    """``(dx, dy, dz)`` of a top-level ``translation_m`` (the SE(3) head's), or None."""
+    try:
+        vals = [float(x) for x in obj["translation_m"]]
+    except (TypeError, ValueError, KeyError):
+        return None
+    return tuple(vals) if len(vals) == 3 and all(math.isfinite(v) for v in vals) else None
+
+
+_CLAUSE = re.compile(r"\s*(moved|added|removed)\s+(?:the|a|an)?\s*([a-z][a-z0-9]*)")
+_BY_DISTANCE = re.compile(r"\bby\s+(\d+(?:\.\d*)?)\s*m\b")
+_DISTANCE_KEY = re.compile(r'"distance_m"\s*:\s*(?=-?\d)')
+
+
 def parse_describe_entries(text):
     """Parse a ``describe`` answer, ``json`` or ``text``, into its entries in answer order.
 
@@ -611,7 +631,8 @@ def parse_describe_entries(text):
         ``volume_m3`` and ``rotation_deg`` as floats, or None when not given or not a number
         (``text`` answers never give a volume), and ``pose``: ``(dx, dy, dz, yaw_deg)`` of a
         ``final_pose``, or None, and ``bbox_before`` / ``bbox_after``: ``(cx, cy, cz, dx, dy, dz)``
-        or None. Entries with an unknown action are skipped.
+        or None, and ``translation_m``: ``(dx, dy, dz)`` written by the SE(3) head
+        (``MODEL.SE3_HEAD``), or None. Entries with an unknown action are skipped.
     """
     out = []
     if text.lstrip().startswith(("[", "{")):
@@ -623,16 +644,110 @@ def parse_describe_entries(text):
                         "distance_m": _number(obj, "distance_m"), "volume_m3": _number(obj, "volume_m3"),
                         "rotation_deg": _number(obj, "rotation_deg"), "pose": _pose(obj),
                         "bbox_before": _box(obj.get("bbox_before")),
-                        "bbox_after": _box(obj.get("bbox_after"))})
+                        "bbox_after": _box(obj.get("bbox_after")),
+                        "translation_m": _translation(obj)})
         return out
     for clause in text.lower().split(";"):
-        m = re.match(r"\s*(moved|added|removed)\s+(?:the|a|an)?\s*([a-z][a-z0-9]*)", clause)
+        m = _CLAUSE.match(clause)
         if m:
-            d = re.search(r"\bby\s+(\d+(?:\.\d*)?)\s*m\b", clause)
+            d = _BY_DISTANCE.search(clause)
             out.append({"action": PRESENT[m.group(1)], "category": m.group(2),
                         "distance_m": float(d.group(1)) if d else None, "volume_m3": None,
-                        "rotation_deg": None, "pose": None, "bbox_before": None, "bbox_after": None})
+                        "rotation_deg": None, "pose": None, "bbox_before": None, "bbox_after": None,
+                        "translation_m": None})
     return out
+
+
+def distance_value_offsets(text):
+    """Where each entry's ``distance_m`` value starts in a ``describe`` answer.
+
+    The SE(3) head (``MODEL.SE3_HEAD``) reads the LLM hidden state that predicts the first
+    token of this value. Entries are numbered as in ``parse_describe_entries``; only those
+    whose distance is a number are listed.
+
+    Parameters
+    ----------
+    text : str
+        Model output or ground truth, ``json`` or ``text``.
+
+    Returns
+    -------
+    list of dict
+        ``entry`` (index into ``parse_describe_entries(text)``), ``value_start`` (character
+        offset of the value's first character), ``span`` (``(start, end)`` of the entry's
+        JSON object, or of the number in a ``text`` clause) and ``json`` (bool).
+    """
+    out = []
+    if text.lstrip().startswith(("[", "{")):
+        k = 0
+        for i, j, obj in _json_object_spans(text):
+            if not isinstance(obj, dict) or PRESENT.get(str(obj.get("action", "")).strip().lower()) is None:
+                continue
+            if _number(obj, "distance_m") is not None:
+                # Nested objects (final_pose, boxes) have no distance_m; with a repeated key JSON
+                # keeps the last one, and so does this.
+                keys = list(_DISTANCE_KEY.finditer(text, i, j))
+                if keys:
+                    out.append({"entry": k, "value_start": keys[-1].end(), "span": (i, j), "json": True})
+            k += 1
+        return out
+    low = text.lower()
+    if len(low) != len(text):  # case folding moved characters: offsets would not line up
+        return out
+    pos = k = 0
+    for clause in low.split(";"):
+        if _CLAUSE.match(clause):
+            d = _BY_DISTANCE.search(clause)
+            if d:
+                out.append({"entry": k, "value_start": pos + d.start(1),
+                            "span": (pos + d.start(1), pos + d.end(1)), "json": False})
+            k += 1
+        pos += len(clause) + 1
+    return out
+
+
+def rewrite_move_poses(text, poses):
+    """Replace located entries' distance and rotation with the SE(3) head's.
+
+    Parameters
+    ----------
+    text : str
+        A ``describe`` answer.
+    poses : dict of int to tuple
+        ``distance_value_offsets`` entry -> ``(translation_xyz, distance_m, rotation_deg)``.
+
+    Returns
+    -------
+    str
+        JSON entries get ``distance_m`` = the head's distance (``DISTANCE_DECIMALS``),
+        ``rotation_deg`` (one decimal) and ``translation_m`` (``POSE_DECIMALS``, world
+        frame), the two new keys right after ``distance_m`` unless already present; the
+        entry is re-serialised compactly. ``text`` clauses only get the distance (``by X.X
+        m``). Other entries and characters are kept as they are.
+    """
+    edits = []
+    for loc in distance_value_offsets(text):
+        if loc["entry"] not in poses:
+            continue
+        t, dist, rot = poses[loc["entry"]]
+        s, e = loc["span"]
+        if not loc["json"]:
+            edits.append((s, e, f"{dist:.1f}"))
+            continue
+        new = {"distance_m": round(float(dist), DISTANCE_DECIMALS) + 0.0,
+               "rotation_deg": round(float(rot), 1) + 0.0,
+               "translation_m": [round(float(x), POSE_DECIMALS) + 0.0 for x in t]}
+        obj = {}
+        for key, val in json.loads(text[s:e]).items():
+            if key in ("rotation_deg", "translation_m") and key in obj:
+                continue
+            obj[key] = new.get(key, val)
+            if key == "distance_m":
+                obj.update(new)
+        edits.append((s, e, _json(obj)))
+    for s, e, rep in sorted(edits, reverse=True):
+        text = text[:s] + rep + text[e:]
+    return text
 
 
 def parse_describe_records(text):
