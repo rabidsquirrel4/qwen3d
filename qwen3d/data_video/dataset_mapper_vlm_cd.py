@@ -3,9 +3,11 @@
 One sample is one example (room + its changes) and one question (see
 ``datasets/vlm_cd.py``). The mapper:
 
-1. reads the example's two ``walkthrough_frames`` row groups from the Hub (RGB, depth,
-   ``c2w`` and per-frame change visibility for both states; the instance maps are never
-   downloaded), retrying on network errors;
+1. reads the example's ``walkthrough_frames`` rows from the Hub or a pinned local
+   selected-example cache (RGB, depth, ``c2w`` and per-frame change visibility; the instance
+   maps are never downloaded), retrying on network errors. Streaming resolves each shard once
+   per process and range-reads it from its signed CDN URL (``_HubShardReader``), only the
+   camera path(s) and image columns the example needs;
 2. picks ``cfg.VLMCD.FRAMES_PER_STATE`` frames per state (stratified random in training,
    evenly spaced at eval), by default the same camera views in both states;
 3. shifts the **after** cameras by ``cfg.VLMCD.AFTER_OFFSET`` metres along +x, so the two
@@ -26,20 +28,30 @@ loss on the answer, and the mask decoder / ghost points are skipped
 (``skip_ghost_points``).
 """
 
+import base64
+import fcntl
 import hashlib
+import io
+import json
 import logging
 import os
 import random
 import time
 import zlib
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from PIL import Image
 
 from .data_utils import get_multiview_xyz, qwen_preprocess_frames
-from .datasets.vlm_cd import ACTIONS, answer, dataset_task, load_index, question
+from .datasets.vlm_cd import ACTIONS, PRESENT, answer, dataset_task, load_index, question
 
 logger = logging.getLogger(__name__)
 
@@ -97,10 +109,10 @@ def visible_changes(changes, visibility, before_ids, after_ids, min_pixels, move
 
     ``visibility`` holds the frames of the path the before state is taken from and
     ``visibility_after`` those of the path the after state is taken from (``None``: the same
-    path, ``VLMCD.PATH_MODE same``). Seen before = ``pixels_before`` in a chosen before frame;
+    path, resolved path mode same). Seen before = ``pixels_before`` in a chosen before frame;
     seen after = ``pixels_after`` in a chosen after frame; the new place is seen by a before
     frame with ``pixels_after`` (that camera looks where the object will be) and the old place
-    by an after frame with ``pixels_before``. In ``PATH_MODE cross`` the before frames are on
+    by an after frame with ``pixels_before``. In resolved path mode cross the before frames are on
     the before path and the after frames on the after path, so the place checks use the other
     state's render from the same camera on each path.
 
@@ -354,6 +366,103 @@ def map_voxels(xyz, rgb, voxel_size, max_tokens, per_voxel, rng):
     }
 
 
+def action_loss_weights(changes, alpha, max_weight):
+    """LM loss weight of each action for ``VLMCD.ACTION_LOSS_ALPHA``.
+
+    ``w_a ~ p_a ** -alpha``, normalized so ``sum_a p_a w_a = 1`` (the mean token weight of the
+    describe entries stays 1), then clipped to ``max_weight``.
+
+    Parameters
+    ----------
+    changes : iterable of dict
+        Index change records of the training examples (``action`` in ``ACTIONS``).
+    alpha : float
+    max_weight : float
+
+    Returns
+    -------
+    weights : dict
+        Action -> weight; an action absent from ``changes`` gets 1.
+    freqs : dict
+        Action -> share ``p_a`` of the changes.
+    """
+    n = {a: 0 for a in ACTIONS}
+    for c in changes:
+        n[c["action"]] += 1
+    total = sum(n.values())
+    if total == 0:
+        raise ValueError("VLMCD.ACTION_LOSS_ALPHA needs training examples with changes")
+    freqs = {a: n[a] / total for a in ACTIONS}
+    raw = {a: freqs[a] ** -alpha for a in ACTIONS if freqs[a] > 0}
+    z = sum(freqs[a] * w for a, w in raw.items())
+    return {a: min(raw[a] / z, max_weight) if a in raw else 1.0 for a in ACTIONS}, freqs
+
+
+def describe_entry_spans(text):
+    """Character span and action of every entry of a ``json`` ``describe`` answer.
+
+    Each top-level ``{...}`` of the array is decoded on its own (its nested objects, the
+    boxes and ``final_pose``, stay inside it); an object that does not decode or has no
+    known ``action`` is not an entry.
+
+    Parameters
+    ----------
+    text : str
+
+    Returns
+    -------
+    list of (int, int, str)
+        ``(start, end, action)``: ``text[start:end]`` is the entry, ``action`` in ``ACTIONS``.
+    """
+    out, dec = [], json.JSONDecoder()
+    i = text.find("{")
+    while i >= 0:
+        try:
+            obj, j = dec.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        action = PRESENT.get(str(obj.get("action", ""))) if isinstance(obj, dict) else None
+        if action is not None:
+            out.append((i, j, action))
+        i = text.find("{", j)
+    return out
+
+
+def answer_token_weights(tokenizer, text, weights):
+    """Per-token LM loss weight of an answer, aligned with its tokens.
+
+    A token overlapping a ``json`` ``describe`` entry gets that entry's action weight (the
+    first entry it overlaps, for a token such as ``},{`` spanning two); every other token,
+    and every token of an answer without entries (``count``, ``text`` format), gets 1.
+
+    Parameters
+    ----------
+    tokenizer : transformers.PreTrainedTokenizerFast
+        The Qwen tokenizer the model tokenizes the chat prompt with. The answer follows
+        ``<|im_start|>assistant\\n`` and precedes ``<|im_end|>``, both token boundaries, so
+        its tokens in the prompt are its tokens alone.
+    text : str
+        The answer.
+    weights : dict
+        Action -> weight (``action_loss_weights``).
+
+    Returns
+    -------
+    list of float
+        One weight per token of ``text``.
+    """
+    offsets = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+    spans = describe_entry_spans(text) if text.lstrip().startswith("[") else []
+    out, j = [1.0] * len(offsets), 0
+    for t, (s, e) in enumerate(offsets):
+        while j < len(spans) and spans[j][1] <= s:
+            j += 1
+        if j < len(spans) and spans[j][0] < e:
+            out[t] = float(weights[spans[j][2]])
+    return out
+
+
 def check_flags(cfg):
     """Reject pathway flag combinations that no run supports.
 
@@ -376,10 +485,18 @@ def check_flags(cfg):
         raise ValueError(f"unknown VLMCD.MAP_SOURCE {vc.MAP_SOURCE!r}; expected frames or points")
     if vc.MAP_SOURCE == "points" and not (single_view and cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.MAP_SOURCE points needs VLMCD.AFTER_FRAMES > 0 and VOXEL_POINT_ENCODER.ENABLED")
-    if vc.PATH_MODE not in ("same", "cross"):
-        raise ValueError(f"unknown VLMCD.PATH_MODE {vc.PATH_MODE!r}; expected same or cross")
-    if vc.PATH_MODE == "cross" and single_view:
-        raise ValueError("VLMCD.PATH_MODE cross needs VLMCD.AFTER_FRAMES 0 (the map -> view "
+    if vc.PATH_MODE not in ("same", "cross", "mixed"):
+        raise ValueError(f"unknown VLMCD.PATH_MODE {vc.PATH_MODE!r}; expected same, cross or mixed")
+    if vc.PATH_MODE == "mixed":
+        if not 0.0 <= float(vc.CROSS_PROB) <= 1.0:
+            raise ValueError(f"VLMCD.CROSS_PROB {vc.CROSS_PROB!r} must be in [0, 1]")
+        if vc.EVAL_PATH_MODE not in ("same", "cross"):
+            raise ValueError(f"unknown VLMCD.EVAL_PATH_MODE {vc.EVAL_PATH_MODE!r}; expected same or cross")
+    # PATH_MODE mixed resolves per example to cross (training, CROSS_PROB) or EVAL_PATH_MODE.
+    may_cross = vc.PATH_MODE == "cross" or (
+        vc.PATH_MODE == "mixed" and (float(vc.CROSS_PROB) > 0.0 or vc.EVAL_PATH_MODE == "cross"))
+    if may_cross and single_view:
+        raise ValueError(f"VLMCD.PATH_MODE {vc.PATH_MODE} needs VLMCD.AFTER_FRAMES 0 (the map -> view "
                          "visibility assumes one camera path)")
     if vc.INPUT_MODE == "2d" and (single_view or cfg.VOXEL_POINT_ENCODER.ENABLED):
         raise ValueError("VLMCD.INPUT_MODE 2d uses plain RGB frames: set VLMCD.AFTER_FRAMES 0, "
@@ -389,6 +506,389 @@ def check_flags(cfg):
     if single_view and (vc.ANSWER_POSE != "none" or vc.ANSWER_BBOX):
         raise ValueError("VLMCD.AFTER_FRAMES > 0 with ANSWER_POSE / ANSWER_BBOX is untested; "
                          "use ANSWER_POSE none and ANSWER_BBOX False (or relax check_flags)")
+
+
+class _HubHTTPError(OSError):
+    """HTTP error from the Hub resolver or the CDN, with the server's retry delay (seconds or None)."""
+
+    def __init__(self, status, retry_after, what):
+        super().__init__(f"HTTP {status} from {what}")
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after(headers):
+    """Seconds the server asks to wait: ``Retry-After`` (delta or HTTP date), else the reset
+    time ``t=`` of the Hub's ``RateLimit`` header; None when neither is given."""
+    value = headers.get("Retry-After")
+    if value:
+        try:
+            return max(0.0, float(value))
+        except ValueError:
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+            except (TypeError, ValueError):
+                pass
+    for part in (headers.get("RateLimit") or "").split(";"):
+        key, _, num = part.strip().partition("=")
+        if key == "t" and num.isdigit():
+            return float(num)
+    return None
+
+
+# Node-local sharing of resolver results (_SharedHubState): a signed URL counts as expired this
+# many seconds before its stated expiry; URLs naming no expiry are assumed to live _URL_LIFE s;
+# HTTP 429 without a retry delay blocks every resolve on the node for _BLOCK_DEFAULT s.
+_URL_MARGIN = 300
+_URL_LIFE = 1800
+_BLOCK_DEFAULT = 60
+
+
+def _url_expiry(url, resolved_at):
+    """Unix time a signed CDN URL stops working (``resolved_at + _URL_LIFE`` when it names none)."""
+    q = parse_qs(urlsplit(url).query)
+    try:
+        if "Expires" in q:  # CloudFront canned policy
+            return float(q["Expires"][0])
+        if "X-Amz-Date" in q and "X-Amz-Expires" in q:  # S3-style presigned
+            start = datetime.strptime(q["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            return start.timestamp() + float(q["X-Amz-Expires"][0])
+        if "Policy" in q:  # CloudFront custom policy: URL-safe base64 JSON next to the Signature
+            policy = json.loads(base64.b64decode(q["Policy"][0].translate(str.maketrans("-_~", "+=/"))))
+            return float(policy["Statement"][0]["Condition"]["DateLessThan"]["AWS:EpochTime"])
+    except (ValueError, KeyError, IndexError, TypeError):
+        pass
+    return resolved_at + _URL_LIFE
+
+
+def _row_group_paths(metadata):
+    """Camera path (``before`` / ``after``) of every row group, from the ``path`` statistics.
+
+    None for row groups holding both paths or lacking statistics, and for every row group of a
+    shard without a ``path`` column.
+    """
+    col = next((j for j in range(metadata.num_columns) if metadata.schema.column(j).path == "path"), None)
+    out = {}
+    for i in range(metadata.num_row_groups):
+        st = metadata.row_group(i).column(col).statistics if col is not None else None
+        p = None
+        if st is not None and st.has_min_max and st.min == st.max:
+            p = st.min.decode() if isinstance(st.min, bytes) else st.min
+        out[i] = p if p in STATES else None
+    return out
+
+
+class _SharedHubState:
+    """Resolver state shared by every process of this user on the node, for one revision.
+
+    ``/tmp/vlmcd_signed_urls_<user>_<revision>.json`` (mode 0600, atomically replaced, guarded
+    by ``flock`` on ``<file>.lock``) holds ``{"urls": {hub path: [signed url, size, expiry]},
+    "blocked_until": unix time}``, so all dataloader workers of all ranks and runs on a node
+    resolve each shard once per URL lifetime, and an HTTP 429 pauses every resolve on the node.
+    It never holds the Hub token. Without a usable lock or file (owned by another user, ...)
+    the process keeps its state to itself.
+    """
+
+    def __init__(self, revision):
+        user = "".join(c if c.isalnum() else "_" for c in os.environ.get("USER") or str(os.getuid()))
+        rev = "".join(c if c.isalnum() else "_" for c in revision)
+        self.path = f"/tmp/vlmcd_signed_urls_{user}_{rev}.json"
+        self._private = {"urls": {}, "blocked_until": 0.0}  # fallback when the file is unusable
+
+    @contextmanager
+    def locked(self):
+        """Hold the node-wide lock; yields the state dict (``save`` it to publish changes)."""
+        try:
+            fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            yield self._private
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield self._load()
+        finally:
+            os.close(fd)  # releases the lock
+
+    def _load(self):
+        state = None
+        try:
+            with open(self.path) as f:
+                if os.fstat(f.fileno()).st_uid == os.getuid():
+                    state = json.load(f)
+        except (OSError, ValueError):
+            pass
+        if not isinstance(state, dict) or not isinstance(state.get("urls"), dict):
+            state = {"urls": {}, "blocked_until": 0.0}
+        state.setdefault("blocked_until", 0.0)
+        return state
+
+    def save(self, state):
+        """Write ``state`` (caller holds the lock); entries past their expiry are dropped."""
+        now = time.time()
+        state["urls"] = {k: v for k, v in state["urls"].items() if v[2] - _URL_MARGIN > now}
+        self._private = state
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(state, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+
+class _CdnFile(io.RawIOBase):
+    """Seekable read-only view of one Hub shard; every ``read`` is one range GET.
+
+    ``pq.ParquetFile(..., pre_buffer=True)`` coalesces the column chunks it needs into a few
+    large reads, so no block cache sits in between.
+    """
+
+    def __init__(self, reader, path):
+        super().__init__()
+        self._reader, self._path = reader, path
+        self._size = reader.url(path)[1]
+        self._pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._size}[whence]
+        self._pos = base + offset
+        return self._pos
+
+    def read(self, size=-1):
+        end = self._size if size is None or size < 0 else min(self._size, self._pos + size)
+        if end <= self._pos:
+            return b""
+        data = self._reader.read_range(self._path, self._pos, end)
+        self._pos = end
+        return data
+
+    def readall(self):
+        return self.read()
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+
+class _HubShardReader:
+    """Per-process reader of revision-pinned Hub shards through their signed CDN URLs.
+
+    The Hub allows an account 5000 ``/resolve/`` requests per 5 minutes, shared by every run.
+    A shard is resolved (one HEAD on ``/resolve/<pinned revision>/<file>``) only when neither
+    this process nor the node-local ``_SharedHubState`` holds a URL valid for another
+    ``_URL_MARGIN`` s; the resolve runs under the node-wide lock (one resolve per shard per
+    node), after a per-process token bucket of ``resolves_per_min`` (one request of burst),
+    and never while an HTTP 429 back-off is in force on the node. Its footer is read once per
+    process; the footer and column-chunk ranges are then plain range GETs on the signed CDN
+    URL, which do not count against the limit. A URL refused with HTTP 403 is replaced once.
+    As in ``local_hub.open_remote_shard``, the Hub token only goes to the Hub host itself
+    (files it serves directly), never to the CDN.
+
+    Parameters
+    ----------
+    open_shards : int
+        Open ``ParquetFile`` readers kept (LRU). Resolved URLs and footers are kept for every
+        shard visited.
+    resolves_per_min : float
+        Resolver requests per minute for this process (<= 0: no limit).
+    """
+
+    def __init__(self, open_shards, resolves_per_min):
+        import requests
+
+        self.pid = os.getpid()
+        self.open_shards = max(1, int(open_shards))
+        self.resolves_per_min = float(resolves_per_min)
+        self._session = requests.Session()
+        self._token = None
+        self._shared = {}             # revision -> _SharedHubState
+        self._urls = {}               # hub path -> (signed url, size, headers, expiry)
+        self._footers = {}            # hub path -> (FileMetaData, row group -> camera path)
+        self._files = OrderedDict()   # hub path -> (_CdnFile, ParquetFile), LRU
+        self._bucket = 1.0
+        self._refill = time.monotonic()
+        self.last_error = None        # _HubHTTPError of the failing request (pyarrow may wrap it)
+        self.resolves = self.shared_hits = self.ranges = self.bytes = self.examples = 0
+        self._window = (time.monotonic(), 0, 0, 0)
+
+    def __reduce__(self):
+        # Spawned dataloader workers get a fresh reader: sessions and open files do not pickle.
+        return _HubShardReader, (self.open_shards, self.resolves_per_min)
+
+    def _fail(self, status, headers, what):
+        self.last_error = _HubHTTPError(status, _retry_after(headers), what)
+        return self.last_error
+
+    def _token_wait(self):
+        """Seconds until the resolver token bucket (capacity 1) has a token (0: take it now)."""
+        if self.resolves_per_min <= 0:
+            return 0.0
+        rate = self.resolves_per_min / 60
+        now = time.monotonic()
+        self._bucket = min(1.0, self._bucket + (now - self._refill) * rate)
+        self._refill = now
+        return 0.0 if self._bucket >= 1 else (1 - self._bucket) / rate
+
+    @staticmethod
+    def _split(path):
+        """``(repo, revision, filename)`` of ``datasets/<repo>@<revision>/<file>``."""
+        if "@" not in path.split("/data/", 1)[0]:
+            raise ValueError(f"vlmcd: {path} is not pinned to a revision")
+        repo, suffix = path.removeprefix("datasets/").split("@", 1)
+        revision, filename = suffix.split("/", 1)
+        return repo, unquote(revision), filename
+
+    def _state(self, revision):
+        if revision not in self._shared:
+            self._shared[revision] = _SharedHubState(revision)
+        return self._shared[revision]
+
+    def block(self, path, seconds):
+        """Pause every resolve on the node for ``seconds`` (after HTTP 429)."""
+        shared = self._state(self._split(path)[1])
+        with shared.locked() as state:
+            state["blocked_until"] = max(state["blocked_until"], time.time() + seconds)
+            shared.save(state)
+
+    def resolve(self, path, stale=None):
+        """Signed URL entry of a shard: the node's shared one, else one resolver request.
+
+        ``stale``: a URL the CDN just refused (HTTP 403); it is not reused.
+        """
+        import requests
+        from huggingface_hub import get_hf_file_metadata, get_token, hf_hub_url
+        from huggingface_hub.utils import build_hf_headers
+
+        repo, revision, filename = self._split(path)
+        url = hf_hub_url(repo, filename, repo_type="dataset", revision=revision)
+        shared = self._state(revision)
+        while True:
+            with shared.locked() as state:
+                entry = state["urls"].get(path)
+                if entry and entry[0] != stale and entry[2] - _URL_MARGIN > time.time():
+                    self.shared_hits += 1
+                    break
+                wait = max(state["blocked_until"] - time.time(), self._token_wait())
+                if wait <= 0:
+                    if self._token is None:
+                        self._token = get_token() or ""
+                    if self.resolves_per_min > 0:
+                        self._bucket -= 1
+                    self.resolves += 1
+                    try:
+                        meta = get_hf_file_metadata(url, token=self._token or None)
+                    except requests.HTTPError as e:
+                        if e.response is None:
+                            raise
+                        err = self._fail(e.response.status_code, e.response.headers, "the Hub resolver")
+                        if err.status == 429:
+                            state["blocked_until"] = max(state["blocked_until"],
+                                                         time.time() + (err.retry_after or _BLOCK_DEFAULT))
+                            shared.save(state)
+                        raise err from e
+                    if meta.size is None:
+                        raise OSError(f"vlmcd: the Hub gave no size for {path}")
+                    entry = [meta.location, meta.size, _url_expiry(meta.location, time.time())]
+                    state["urls"][path] = entry
+                    shared.save(state)
+                    break
+            # Sleep outside the lock: another process may publish the URL meanwhile.
+            time.sleep(min(wait, 30.0))
+        location, size, expiry = entry
+        headers = (build_hf_headers(token=self._token or None)
+                   if urlsplit(location).netloc == urlsplit(url).netloc else {})
+        self._urls[path] = (location, size, headers, expiry)
+        return self._urls[path]
+
+    def url(self, path):
+        """``(signed url, size, headers, expiry)`` of a shard, resolving it when unknown or expiring."""
+        entry = self._urls.get(path)
+        if entry is None or entry[3] - _URL_MARGIN <= time.time():
+            entry = self.resolve(path)
+        return entry
+
+    def read_range(self, path, start, end):
+        """Bytes ``[start, end)`` of a shard: one range GET on its signed URL."""
+        refreshed = False
+        while True:
+            url, size, headers, _ = self.url(path)
+            self.ranges += 1
+            with self._session.get(url, stream=True, timeout=(10, 120), headers={
+                    **headers, "Range": f"bytes={start}-{end - 1}", "Accept-Encoding": "identity"}) as r:
+                if r.status_code == 403 and not refreshed:  # the signed URL expired
+                    refreshed = True
+                    self.resolve(path, stale=url)
+                    continue
+                if not (r.status_code == 206 or (r.status_code == 200 and start == 0 and end == size)):
+                    err = self._fail(r.status_code, r.headers, "the CDN")
+                    if err.status == 429:
+                        self.block(path, err.retry_after or _BLOCK_DEFAULT)
+                    raise err
+                data = r.content
+            if len(data) != end - start:
+                raise OSError(f"vlmcd: short read of {path} ({len(data)} of {end - start} bytes)")
+            self.bytes += len(data)
+            return data
+
+    def open(self, path):
+        """``(ParquetFile, row group -> camera path)`` of a shard; its footer is read once."""
+        if path in self._files:
+            self._files.move_to_end(path)
+            return self._files[path][1], self._footers[path][1]
+        if len(self._files) >= self.open_shards:
+            _, (old, _) = self._files.popitem(last=False)
+            old.close()
+        f = _CdnFile(self, path)
+        try:
+            footer = self._footers.get(path)
+            if footer is None:
+                pf = pq.ParquetFile(f, pre_buffer=True)
+                footer = self._footers[path] = (pf.metadata, _row_group_paths(pf.metadata))
+            else:
+                pf = pq.ParquetFile(f, metadata=footer[0], pre_buffer=True)
+        except Exception:
+            f.close()
+            raise
+        self._files[path] = (f, pf)
+        return pf, footer[1]
+
+    def reset(self):
+        """Fresh HTTP session after a failed read; resolved URLs and footers stay cached."""
+        import requests
+
+        self._session.close()
+        self._session = requests.Session()
+        self.last_error = None
+
+    def count_example(self):
+        """Count one streamed example; every 1000th logs this process's Hub request rate."""
+        self.examples += 1
+        if self.examples % 1000:
+            return
+        now = time.monotonic()
+        t, resolves, ranges, nbytes = self._window
+        minutes = max(now - t, 1e-6) / 60
+        # WARNING level: this module's logger has no handler of its own (spawned dataloader
+        # workers have none at all), and Python's last-resort handler drops INFO.
+        logger.warning(
+            f"vlmcd hub reads (pid {self.pid}): {self.examples} examples, {self.resolves} resolver "
+            f"requests ({self.shared_hits} URLs taken from the node cache), {self.ranges} CDN range "
+            f"requests, {self.bytes / 2**30:.2f} GiB; last 1000 "
+            f"examples in {minutes:.1f} min: {(self.resolves - resolves) / minutes:.1f} resolves/min, "
+            f"{(self.ranges - ranges) / minutes:.1f} range requests/min, "
+            f"{(self.bytes - nbytes) / 2**20 / (minutes * 60):.1f} MiB/s")
+        self._window = (now, self.resolves, self.ranges, self.bytes)
 
 
 class VlmCdDatasetMapper:
@@ -402,9 +902,12 @@ class VlmCdDatasetMapper:
     is_train : bool
     dataset_name : str
         ``vlmcd_<task>_<split>``.
+    dataset_dicts : list of dict, optional
+        The training dataset dicts this mapper serves; required in training with
+        ``VLMCD.ACTION_LOSS_ALPHA`` > 0 (the action frequencies are counted over them).
     """
 
-    def __init__(self, cfg, is_train, dataset_name):
+    def __init__(self, cfg, is_train, dataset_name, dataset_dicts=None):
         self.cfg = cfg
         self.is_train = is_train
         self.dataset_name = dataset_name
@@ -412,8 +915,7 @@ class VlmCdDatasetMapper:
         self.vc = cfg.VLMCD
         self.index = load_index()
         self.examples = self.index["examples"]
-        self._fs = None
-        self._fs_pid = None
+        self._hub_reader = None
         check_flags(cfg)
         # Pathway switches (see check_flags): one view vs the map (qwen3d_points_dist), and a map
         # from the raw before point cloud instead of RGB-D frames.
@@ -421,32 +923,122 @@ class VlmCdDatasetMapper:
         self.points_map = self.vc.MAP_SOURCE == "points"
 
         from transformers import AutoProcessor
-        self._qwen_image_processor = AutoProcessor.from_pretrained(
+        processor = AutoProcessor.from_pretrained(
             cfg.QWEN_MODEL, min_pixels=cfg.INPUT.MIN_PIXEL, max_pixels=cfg.INPUT.MAX_PIXEL,
-        ).image_processor
+        )
+        self._qwen_image_processor = processor.image_processor
+
+        # VLMCD.ACTION_LOSS_ALPHA: per-token answer loss weights, training only. The action
+        # frequencies come from the training examples this mapper serves (dataset_dicts).
+        self._tokenizer = None
+        self.action_weights = None
+        if is_train and float(self.vc.ACTION_LOSS_ALPHA) > 0:
+            if dataset_dicts is None:
+                raise ValueError("VLMCD.ACTION_LOSS_ALPHA needs the training dataset dicts")
+            self._tokenizer = processor.tokenizer
+            self.action_weights, freqs = action_loss_weights(
+                (c for d in dataset_dicts for c in self.examples[d["example_id"]]["changes"]),
+                float(self.vc.ACTION_LOSS_ALPHA), float(self.vc.ACTION_LOSS_MAX))
+            logging.getLogger("detectron2").info(  # this module's own INFO lines have no handler
+                f"vlmcd {dataset_name}: ACTION_LOSS_ALPHA={self.vc.ACTION_LOSS_ALPHA} "
+                f"ACTION_LOSS_MAX={self.vc.ACTION_LOSS_MAX}: "
+                + ", ".join(f"p_{a}={freqs[a]:.4f}" for a in ("move", "remove", "add"))
+                + "; " + ", ".join(f"w_{a}={self.action_weights[a]:.3f}" for a in ("move", "remove", "add")))
+            if self.task == "describe" and self.vc.ANSWER_FORMAT != "json":
+                logger.warning("vlmcd: ACTION_LOSS_ALPHA weights json describe entries only; "
+                               f"ANSWER_FORMAT {self.vc.ANSWER_FORMAT} answers keep weight 1")
 
     # ------------------------------------------------------------------ reading
-    def fs(self):
-        """One ``HfFileSystem`` per process (dataloader workers must not share one).
+    def _hub(self):
+        """This process's ``_HubShardReader`` (each dataloader worker builds its own)."""
+        if self._hub_reader is None or self._hub_reader.pid != os.getpid():
+            self._hub_reader = _HubShardReader(self.vc.HUB_OPEN_SHARDS, self.vc.HUB_RESOLVES_PER_MIN)
+        return self._hub_reader
 
-        Returns
-        -------
-        huggingface_hub.HfFileSystem
+    @contextmanager
+    def _local_parquet_file(self, loc, example_id, kind):
+        """A ``VLMCD.LOCAL_DIR`` payload: the example's selected-example file, else its full shard."""
+        key = hashlib.sha256(f"{loc['path']}\n{example_id}".encode()).hexdigest()
+        sparse = os.path.join(self.vc.LOCAL_DIR, "examples", f"{kind}-{key}.parquet")
+        selected = os.path.isfile(sparse)
+        path = (sparse if selected else
+                os.path.join(self.vc.LOCAL_DIR, "data", loc["path"].split("/data/", 1)[1]))
+        with pq.ParquetFile(path, pre_buffer=True) as pf:
+            yield pf, selected
+
+    def _retry_wait(self, e, attempt):
+        """Seconds before the next read attempt: exponential back-off with jitter; on HTTP 429
+        / 5xx at least the server's ``Retry-After``."""
+        err = e if isinstance(e, _HubHTTPError) else getattr(self._hub_reader, "last_error", None)
+        base = 2 ** attempt
+        if err is not None and (err.status == 429 or err.status >= 500):
+            return max(base, err.retry_after or 0) + random.uniform(0, base)
+        return base + random.random()
+
+    @staticmethod
+    def _read_groups(pf, plan, meta, hub_id):
+        """The rows of ``hub_id`` in ``(row groups, image columns)`` parts of one shard.
+
+        Every part reads ``meta`` plus its image columns; the columns of other parts come back
+        null in it (``load_frames`` never reads them for those rows).
         """
-        if self._fs is None or self._fs_pid != os.getpid():
-            from huggingface_hub import HfFileSystem
-            self._fs = HfFileSystem()
-            self._fs_pid = os.getpid()
-        return self._fs
+        schema = pf.schema_arrow
+        columns = list(dict.fromkeys(meta + [c for _, image in plan for c in image]))
+        parts = []
+        for groups, image in plan:
+            if not groups:
+                continue
+            t = pf.read_row_groups(groups, columns=meta + image)
+            t = t.filter(t["example_id"].to_numpy(zero_copy_only=False) == hub_id)
+            parts.append(pa.table({c: t[c] if c in t.column_names else pa.nulls(t.num_rows, schema.field(c).type)
+                                   for c in columns}))
+        return pa.concat_tables(parts) if parts else schema.empty_table().select(columns)
 
-    def read_example_frames(self, example_id, rec):
-        """Read all frames of one example from the Hub (or ``VLMCD.LOCAL_DIR``).
+    def _stream_frames(self, loc, hub_id, path_mode, states, depth):
+        """The frame rows ``read_example_frames`` streams: see its docstring."""
+        pf, rg_path = self._hub().open(loc["path"])
+        names = pf.schema_arrow.names
+        meta = ([c for c in FRAME_COLUMNS if not c.startswith(("rgb_", "depth_"))]
+                + [c for c in OPTIONAL_FRAME_COLUMNS if c in names])
+
+        def image(sts):
+            return [f"{k}_{s}" for k in (("rgb", "depth") if depth else ("rgb",)) for s in sts]
+
+        groups = {p: sorted(g for g in loc["row_groups"] if rg_path.get(g) == p) for p in (*STATES, None)}
+        same = [(sorted(groups["before"] + groups[None]), image(states))]
+        if path_mode != "cross" or "path" not in names or not (groups["after"] or groups[None]):
+            return self._read_groups(pf, same, meta, hub_id)
+        # cross: before-path rows serve the before state, after-path rows the after state;
+        # row groups holding both paths (or no statistics) get every image column.
+        table = self._read_groups(pf, [(groups["before"], image([s for s in states if s == "before"])),
+                                       (groups["after"], image([s for s in states if s == "after"])),
+                                       (groups[None], image(states))], meta, hub_id)
+        if "after" in table["path"].to_pylist():
+            return table
+        # A single-path example (the mixed row groups held other examples' after rows):
+        # load_frames takes both states from the before path.
+        return self._read_groups(pf, same, meta, hub_id)
+
+    def read_example_frames(self, example_id, rec, path_mode, states=STATES, depth=True):
+        """Read the frames of one example from the Hub (or ``VLMCD.LOCAL_DIR``).
+
+        Streaming reads only what ``load_frames`` uses: the row groups of the camera path(s) of
+        ``path_mode`` (same: the before path; cross: the before path's rows with the before
+        state's images and the after path's rows with the after state's images) and the image
+        columns of ``states``. Image columns a row does not need come back null; columns no row
+        needs are left out. ``VLMCD.LOCAL_DIR`` reads every frame column, as it always did.
 
         Parameters
         ----------
         example_id : str
         rec : dict
             The example's index record (``frames.path``, ``frames.row_groups``).
+        path_mode : str
+            ``same`` or ``cross``, from ``resolve_path_mode``.
+        states : sequence of str
+            States whose frames are decoded (``load_frames``: those with frame ids).
+        depth : bool
+            Stream the depth columns (False: the 2D input, which never decodes depth).
 
         Returns
         -------
@@ -455,37 +1047,40 @@ class VlmCdDatasetMapper:
             sorted by ``frame_index``.
         """
         loc = rec["frames"]
+        hub_id = rec.get("hub_example_id", example_id)
         last = None
         for attempt in range(self.vc.RETRIES):
             try:
                 if self.vc.LOCAL_DIR:
-                    # A local copy made with `hf download ... --local-dir LOCAL_DIR`.
-                    path = os.path.join(self.vc.LOCAL_DIR, "data", loc["path"].split("/data/", 1)[1])
-                    f = open(path, "rb")
+                    with self._local_parquet_file(loc, hub_id, "frames") as (pf, selected):
+                        columns = FRAME_COLUMNS + [c for c in OPTIONAL_FRAME_COLUMNS if c in pf.schema_arrow.names]
+                        table = (pf.read(columns=columns) if selected else
+                                 pf.read_row_groups(loc["row_groups"], columns=columns))
                 else:
-                    f = self.fs().open(loc["path"], block_size=8 * 2**20)
-                with f:
-                    pf = pq.ParquetFile(f)
-                    columns = FRAME_COLUMNS + [c for c in OPTIONAL_FRAME_COLUMNS if c in pf.schema_arrow.names]
-                    table = pf.read_row_groups(loc["row_groups"], columns=columns)
+                    table = self._stream_frames(loc, hub_id, path_mode, states, depth)
                 ids = table["example_id"].to_numpy(zero_copy_only=False)
                 # Merged indexes (data/vlm_cd_bal) prefix ids that collide across repos;
                 # the shard rows keep the repo's own id in ``hub_example_id``.
-                table = table.filter(ids == rec.get("hub_example_id", example_id))
+                table = table.filter(ids == hub_id)
                 if table.num_rows == 0:
                     raise KeyError(f"{example_id} not in {loc}")
+                if not self.vc.LOCAL_DIR:
+                    self._hub().count_example()
                 return table.sort_by("frame_index")
             except KeyError:
                 raise
-            except Exception as e:  # network errors, truncated reads
+            except Exception as e:  # network errors, HTTP 429 / 5xx, truncated reads
                 last = e
-                wait = 2 ** attempt + random.random()
+                if attempt + 1 == self.vc.RETRIES:
+                    break
+                wait = self._retry_wait(e, attempt)
                 logger.warning(f"vlmcd: reading {example_id} failed ({e!r}); retry in {wait:.1f} s")
-                self._fs = None
+                if self._hub_reader is not None:
+                    self._hub_reader.reset()
                 time.sleep(wait)
         raise RuntimeError(f"vlmcd: could not read frames of {example_id}") from last
 
-    def load_frames(self, example_id, rec, before_ids, after_ids):
+    def load_frames(self, example_id, rec, before_ids, after_ids, path_mode):
         """Decode the chosen frames, from the eval cache when possible.
 
         Parameters
@@ -494,6 +1089,8 @@ class VlmCdDatasetMapper:
         rec : dict
             Index record.
         before_ids, after_ids : list of int
+        path_mode : str
+            ``same`` or ``cross``, from ``resolve_path_mode``.
 
         Returns
         -------
@@ -502,11 +1099,13 @@ class VlmCdDatasetMapper:
             in mm, ``c2w_<state>`` float32 ``(V, 4, 4)``, ``visibility`` (frame index
             to ``change_visibility`` on the before state's path), ``visibility_after`` (the
             same on the after state's path), and ``cross_path`` (bool array: the after state
-            comes from the after camera path, ``VLMCD.PATH_MODE cross`` on two-path data).
+            comes from the after camera path: ``path_mode`` cross on two-path data).
         """
         cache = None
         if self.vc.CACHE_DIR and not self.is_train:
-            key = hashlib.md5(f"{before_ids}|{after_ids}|{self.vc.PATH_MODE}".encode()).hexdigest()[:10]
+            key = hashlib.md5(
+                f"{rec['frames']['path']}|{rec.get('hub_example_id', example_id)}|"
+                f"{before_ids}|{after_ids}|{path_mode}".encode()).hexdigest()[:10]
             cache = os.path.join(self.vc.CACHE_DIR, f"{example_id}_{key}.npz")
             if os.path.exists(cache):
                 with np.load(cache, allow_pickle=True) as z:
@@ -515,12 +1114,15 @@ class VlmCdDatasetMapper:
                     out["visibility_after"] = z["visibility_after"].item()
                 return out
 
-        table = self.read_example_frames(example_id, rec)
+        # Depth is decoded for the 3D input and kept in the eval cache; the 2D input never uses it.
+        depth = self.vc.INPUT_MODE != "2d" or cache is not None
+        table = self.read_example_frames(example_id, rec, path_mode,
+                                         [s for s, ids in zip(STATES, (before_ids, after_ids)) if ids], depth)
         fidx = table["frame_index"].to_pylist()
         # Two-path releases tag each row with its camera path; older ones have one path.
         paths = table["path"].to_pylist() if "path" in table.column_names else ["before"] * len(fidx)
-        cross = self.vc.PATH_MODE == "cross" and "after" in paths
-        if self.vc.PATH_MODE == "cross" and not cross:
+        cross = path_mode == "cross" and "after" in paths
+        if path_mode == "cross" and not cross:
             global _WARNED_SINGLE_PATH
             if not _WARNED_SINGLE_PATH:
                 logger.warning(f"vlmcd: PATH_MODE cross, but {example_id} has one camera path; "
@@ -542,11 +1144,13 @@ class VlmCdDatasetMapper:
                 out[f"depth_{state}"] = np.zeros((0, h, w), np.uint16)
                 out[f"c2w_{state}"] = np.zeros((0, 4, 4), np.float32)
                 continue
-            rgb_col, depth_col = table[f"rgb_{state}"], table[f"depth_{state}"]
+            rgb_col = table[f"rgb_{state}"]
             out[f"rgb_{state}"] = np.stack([
                 np.frombuffer(rgb_col[r].as_py(), np.uint8).reshape(h, w, 3) for r in rows])
-            out[f"depth_{state}"] = np.stack([
-                np.frombuffer(depth_col[r].as_py(), np.uint16).reshape(h, w) for r in rows])
+            if f"depth_{state}" in table.column_names:  # streamed without depth for the 2D input
+                depth_col = table[f"depth_{state}"]
+                out[f"depth_{state}"] = np.stack([
+                    np.frombuffer(depth_col[r].as_py(), np.uint16).reshape(h, w) for r in rows])
             out[f"c2w_{state}"] = c2w[rows]
         if cache:
             os.makedirs(self.vc.CACHE_DIR, exist_ok=True)
@@ -577,22 +1181,26 @@ class VlmCdDatasetMapper:
                            "`python vlm_cd/prepare_vlm_cd.py` (VOXEL_POINT_ENCODER needs them)")
         cols = ["example_id", "pc_origin", "pc_scale", "static_xyz_q", "moved_before_xyz_q",
                 "static_rgb", "moved_before_rgb"]
+        hub_id = rec.get("hub_example_id", example_id)
         last = None
         for attempt in range(self.vc.RETRIES):
             try:
                 if self.vc.LOCAL_DIR:
-                    path = os.path.join(self.vc.LOCAL_DIR, "data", loc["path"].split("/data/", 1)[1])
-                    f = open(path, "rb")
+                    with self._local_parquet_file(loc, hub_id, "points") as (pf, selected):
+                        t = (pf.read(columns=cols) if selected else
+                             pf.read_row_group(loc["row_group"], columns=cols))
                 else:
-                    f = self.fs().open(loc["path"], block_size=8 * 2**20)
-                with f:
-                    t = pq.ParquetFile(f).read_row_group(loc["row_group"], columns=cols)
+                    pf, _ = self._hub().open(loc["path"])
+                    t = pf.read_row_group(loc["row_group"], columns=cols)
                 break
             except Exception as e:
                 last = e
-                wait = 2 ** attempt + random.random()
+                if attempt + 1 == self.vc.RETRIES:
+                    continue
+                wait = self._retry_wait(e, attempt)
                 logger.warning(f"vlmcd: reading points of {example_id} failed ({e!r}); retry in {wait:.1f} s")
-                self._fs = None
+                if self._hub_reader is not None:
+                    self._hub_reader.reset()
                 time.sleep(wait)
         else:
             raise RuntimeError(f"vlmcd: could not read points of {example_id}") from last
@@ -747,6 +1355,29 @@ class VlmCdDatasetMapper:
             after_ids = sample_frame_ids(n, k, self.is_train, rng)
         return before_ids, after_ids
 
+    def resolve_path_mode(self, rng):
+        """The camera-path mode of one example: ``same`` or ``cross``.
+
+        ``VLMCD.PATH_MODE`` same / cross apply as they are. ``mixed`` draws cross with
+        probability ``VLMCD.CROSS_PROB`` per training example (from the example's ``rng``) and is
+        ``VLMCD.EVAL_PATH_MODE`` in evaluation. ``load_frames`` falls back to the before path on
+        single-path examples either way.
+
+        Parameters
+        ----------
+        rng : random.Random
+
+        Returns
+        -------
+        str
+        """
+        mode = self.vc.PATH_MODE
+        if mode != "mixed":
+            return mode
+        if not self.is_train:
+            return self.vc.EVAL_PATH_MODE
+        return "cross" if rng.random() < float(self.vc.CROSS_PROB) else "same"
+
     def select_changes(self, changes, visibility, before_ids, after_ids, visibility_after=None):
         """The changes the target lists, by pathway.
 
@@ -759,7 +1390,7 @@ class VlmCdDatasetMapper:
         before_ids, after_ids : list of int
             From ``select_frame_ids``.
         visibility_after : dict, optional
-            The same on the after state's path (``PATH_MODE cross``); ``None``: one path.
+            The same on the after state's path (resolved path mode cross); ``None``: one path.
 
         Returns
         -------
@@ -796,16 +1427,18 @@ class VlmCdDatasetMapper:
         rng = random.Random() if self.is_train else random.Random(0)
         single_view, points_map = self.single_view, self.points_map
         before_ids, after_ids = self.select_frame_ids(rec, example_id, rng)
+        path_mode = self.resolve_path_mode(rng)
 
         try:
-            fr = self.load_frames(example_id, rec, before_ids, after_ids)
+            fr = self.load_frames(example_id, rec, before_ids, after_ids, path_mode)
         except Exception:
             if self.is_train:
                 logger.exception(f"vlmcd: skipping {example_id}")
                 return None
             raise
 
-        # select_changes already applies ONLY_VISIBLE_CHANGES (or the map -> view filter)
+        # select_changes already applies ONLY_VISIBLE_CHANGES (or the map -> view filter);
+        # cross_path is the example's resolved mode after the single-path fallback.
         cross = bool(fr["cross_path"])
         changes = self.select_changes(rec["changes"], fr["visibility"], before_ids, after_ids,
                                       fr["visibility_after"] if cross else None)
@@ -941,6 +1574,9 @@ class VlmCdDatasetMapper:
             "visible_changes": [[c["action"], c["category"]] for c in changes],
             "counts": counts,
         }
+        if self.action_weights is not None:
+            # One weight per answer token, parallel to "answers" (VLMCD.ACTION_LOSS_ALPHA, training only).
+            lang["answer_token_weights"] = [answer_token_weights(self._tokenizer, target, self.action_weights)]
         return {
             "dataset_name": self.dataset_name,
             "image_id": example_id,

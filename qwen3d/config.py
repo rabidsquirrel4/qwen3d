@@ -297,6 +297,12 @@ def add_maskformer2_video_config(cfg):
     cfg.DATALOADER.PREFETCH_FACTOR = 2
     # CountBalancedSampler: P(count c) ~ n_c ** (1 - alpha); 0 = natural, 0.5 = square root, 1 = uniform over counts
     cfg.DATALOADER.COUNT_BALANCE_ALPHA = 1.0
+    # CountBalancedSampler: no count drawn more than this many times its natural rate (0 = no cap)
+    cfg.DATALOADER.COUNT_BALANCE_MAX_RATIO = 0.0
+    # CountBalancedSampler: also reweight scene sources (ithor / procthor / holodeck, from scene_name). An entry's
+    # draw weight ~ n_count ** -COUNT_BALANCE_ALPHA * n_source ** -SOURCE_BALANCE_ALPHA, uniform within each
+    # (count, source) cell, COUNT_BALANCE_MAX_RATIO then capping each cell. 0 = off (count-only, unchanged stream)
+    cfg.DATALOADER.SOURCE_BALANCE_ALPHA = 0.0
     cfg.POINT_PROMPT = False
     cfg.MULTI_POINT_PROMPT = None
     cfg.TREAT_FORCE_DECODER_3D_AS_2D = False
@@ -464,8 +470,13 @@ def add_maskformer2_video_config(cfg):
     # Releases with two camera paths per scene (walkthrough.after_path "independent") render both
     # states along both paths. "same": both states' frames from the before path (paired views);
     # "cross": before-state frames from the before path, after-state frames from the after path.
+    # "mixed": in training each example independently is cross with probability CROSS_PROB, else
+    # same; in evaluation every example uses EVAL_PATH_MODE ("same" or "cross"). The prompt and
+    # the visibility filtering follow each example's resolved mode.
     # Single-path data (no `path` column, or after_path "same") always behaves as "same".
     cfg.VLMCD.PATH_MODE = "same"
+    cfg.VLMCD.CROSS_PROB = 0.5
+    cfg.VLMCD.EVAL_PATH_MODE = "same"
     cfg.VLMCD.IMAGE_SIZE = 448           # upsample the 256 px frames (0 keeps 256: 81 instead of 256 tokens/frame)
     cfg.VLMCD.AFTER_OFFSET = 20.0        # metres the after scan is shifted along +x (rooms are < 11 m)
     # "time": two point-cloud blocks at true coordinates, told apart by their RoPE time position
@@ -496,6 +507,12 @@ def add_maskformer2_video_config(cfg):
     # and bbox_after (moved / added objects seen after), {"center", "size"} in metres. Needs the
     # AABB sizes in index.json (prepare_vlm_cd.py).
     cfg.VLMCD.ANSWER_BBOX = False
+    # Training LM loss weight of the tokens of each json describe entry by its action: w_a ~ p_a ** -ACTION_LOSS_ALPHA
+    # (p_a = share of action a among the changes of the training examples), normalized so sum_a p_a w_a = 1 and
+    # clipped to ACTION_LOSS_MAX; every other answer token (brackets, commas, <|im_end|>, count answers) weighs 1.
+    # The loss is the weighted mean over answer tokens. 0 = off (the plain mean, unchanged).
+    cfg.VLMCD.ACTION_LOSS_ALPHA = 0.0
+    cfg.VLMCD.ACTION_LOSS_MAX = 4.0
     # Map -> single view: the before scan (FRAMES_PER_STATE frames) is the map, the after scan
     # only AFTER_FRAMES RGB-D views (0: the usual FRAMES_PER_STATE / SAME_FRAMES views). The
     # answer then lists the changes those views reveal (visible_changes_from_view). Needs an
@@ -529,6 +546,13 @@ def add_maskformer2_video_config(cfg):
     # frame, standard M-RoPE), no depth or poses.
     cfg.VLMCD.INPUT_MODE = "3d"
     cfg.VLMCD.RETRIES = 5                # Hub read attempts per example
+    # Streaming (dataset_mapper_vlm_cd._HubShardReader): the Hub allows an account 5000 /resolve/
+    # requests per 5 min across all runs. Each shard is resolved once per signed-URL lifetime per
+    # node (URLs shared in /tmp/vlmcd_signed_urls_<user>_<rev>.json, an HTTP 429 pauses the whole
+    # node) and then range-read from the CDN, which does not count. Per-process resolver cap
+    # (0: none); 3 runs x 16 processes x 6/min x 5 min = 1440 at worst.
+    cfg.VLMCD.HUB_RESOLVES_PER_MIN = 6
+    cfg.VLMCD.HUB_OPEN_SHARDS = 8        # open shard readers per process (footers stay cached for all)
     cfg.VLMCD.CACHE_DIR = ""             # if set, cache eval frames here (deterministic at eval)
     cfg.VLMCD.LOCAL_DIR = ""             # read shards from a local `hf download` copy instead of streaming
     cfg.VLMCD.EVAL_SUBSET = 0            # evaluate on a fixed random subset of this many examples (0: all)
