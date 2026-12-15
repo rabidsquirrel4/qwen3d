@@ -1,5 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates.
+import bisect
 import copy
+import itertools
 import logging
 import random
 from pathlib import Path
@@ -260,6 +262,13 @@ class Qwen3D(nn.Module):
                 max_points=cfg.VOXEL_POINT_ENCODER.POINTS_PER_VOXEL,
                 map_tokens=cfg.VLMCD.MAP_SOURCE == "points",
             )
+
+        # Auxiliary SE(3) regression head for moves (MODEL.SE3_HEAD, qwen3d/modeling/se3_head.py):
+        # fully trainable, fp32; absent (and so out of the state dict) when disabled.
+        self.se3_head = None
+        if cfg.MODEL.SE3_HEAD.ENABLED:
+            from qwen3d.modeling.se3_head import SE3Head
+            self.se3_head = SE3Head(qwen_hidden_dim, hidden_dim=cfg.MODEL.SE3_HEAD.HIDDEN_DIM)
 
         self.mask_decoder = mask_decoder
         self.criterion = criterion
@@ -1119,6 +1128,128 @@ class Qwen3D(nn.Module):
 
         return featurecloud, image_grid_thw
 
+    def _embed_tokens(self):
+        """The LLM's token embedding (LoRA wraps the base model an extra level deep)."""
+        if self.cfg.USE_LORA:
+            return self.qwen_model.base_model.model.model.embed_tokens
+        return self.qwen_model.model.embed_tokens
+
+    def _answer_attention_mask(self, padding_mask, answer_start):
+        """Attention mask of a teacher-forced pass (prompt + answer).
+
+        With ``CAUSAL_MASK`` the padding mask; otherwise a per-example 4D mask, bidirectional
+        on the prompt (so points can attend to each other) and causal over the answer span.
+        """
+        if self.cfg.CAUSAL_MASK:
+            return padding_mask
+        B, L = padding_mask.shape
+        full_padding_mask = build_full_mask(padding_mask, padding_mask.device)
+        causal_mask = torch.tril(torch.ones((L, L), dtype=torch.bool, device=padding_mask.device))
+        for b in range(B):
+            full_padding_mask[b, 0, : answer_start[b], answer_start[b] :] = False
+            full_padding_mask[b, 0, answer_start[b] :, answer_start[b] :] = (
+                causal_mask[answer_start[b] :, answer_start[b] :]
+            )
+        return torch.where(full_padding_mask, 0.0, torch.finfo(self.qwen_model.dtype).min)
+
+    @staticmethod
+    def _se3_token_indices(offsets, chars):
+        """Index of the token whose character span holds each offset in ``chars`` (-1: none).
+
+        Parameters
+        ----------
+        offsets : torch.Tensor
+            ``(L, 2)`` tokenizer offsets of one text.
+        chars : list of int
+        """
+        spans = offsets.tolist()
+        out = []
+        for c in chars:
+            # The answer closes the text: search from the end.
+            out.append(next((i for i in range(len(spans) - 1, -1, -1)
+                             if spans[i][0] <= c < spans[i][1]), -1))
+        return out
+
+    def _token_char_ends(self, ids, text):
+        """End offset in ``text`` (the decoded answer) of each generated token, or None.
+
+        Per-token decoding is exact for the byte-level vocabulary on ASCII output; otherwise
+        each prefix is decoded.
+        """
+        tok = self.qwen_processor.tokenizer
+        kw = dict(skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        pieces = [tok.decode([i], **kw) for i in ids]
+        if "".join(pieces) == text:
+            return list(itertools.accumulate(len(p) for p in pieces))
+        ends = [len(tok.decode(ids[: n + 1], **kw)) for n in range(len(ids))]
+        if not ends or ends[-1] != len(text) or any(a > b for a, b in zip(ends, ends[1:])):
+            return None
+        return ends
+
+    def _se3_apply(self, inputs, sequences, answer_start, text):
+        """Run the SE(3) head on a generated ``describe`` answer (``MODEL.SE3_HEAD``, eval).
+
+        One teacher-forced pass over the prompt and the model's own answer (up to the last
+        token needed) gives, for each entry whose ``distance_m`` value can be located, the
+        hidden state that predicted the value's first token; the head maps it to the move.
+
+        Parameters
+        ----------
+        inputs : dict
+            The generation inputs (spliced prompt).
+        sequences : torch.Tensor
+            ``generate``'s ``(1, L)`` sequences: prompt then answer.
+        answer_start : int
+            First answer position.
+        text : str
+            The decoded answer.
+
+        Returns
+        -------
+        tuple
+            The answer, with ``OVERRIDE_TEXT`` each located entry's ``distance_m`` /
+            ``rotation_deg`` replaced by the head's and ``translation_m`` added
+            (``vlm_cd.rewrite_move_poses``), and ``{"pred_text_raw", "se3_entries"}`` with the
+            raw answer and per located entry ``entry``, ``translation_m``, ``distance_m``,
+            ``rotation_deg``. Entries that cannot be located keep their text values.
+        """
+        from qwen3d.data_video.datasets.vlm_cd import distance_value_offsets, rewrite_move_poses
+
+        info = {"pred_text_raw": text, "se3_entries": []}
+        locs = distance_value_offsets(text)
+        if not locs or "inputs_embeds" not in inputs:
+            return text, info
+        ends = self._token_char_ends(sequences[0, answer_start:].tolist(), text)
+        if not ends:
+            return text, info
+        # k: the answer token holding the value's first character; its predictor sits at k - 1.
+        found = [(loc, bisect.bisect_right(ends, loc["value_start"])) for loc in locs]
+        found = [(loc, k) for loc, k in found if k < len(ends)]
+        if not found:
+            return text, info
+        gen = sequences[:, answer_start : answer_start + max(k for _, k in found)]
+        tf = {key: val for key, val in inputs.items() if key not in ("use_cache", "attention_mask", "labels")}
+        tf["input_ids"] = torch.cat([inputs["input_ids"], gen], dim=1)
+        tf["inputs_embeds"] = torch.cat(
+            [inputs["inputs_embeds"], self._embed_tokens()(gen).to(inputs["inputs_embeds"].dtype)], dim=1)
+        tf["padding_mask"] = torch.cat(
+            [inputs["padding_mask"], torch.ones_like(gen, dtype=inputs["padding_mask"].dtype)], dim=1)
+        tf["attention_mask"] = self._answer_attention_mask(tf["padding_mask"], inputs["answer_start"])
+        tf.update(output_hidden_states=True, generate_mode=False, use_cache=False)
+        with torch.no_grad():
+            hidden = self.qwen_model(**tf).hidden_states[-1][0]
+            pred = self.se3_head(hidden[[answer_start + k - 1 for _, k in found]])
+        poses = {}
+        for (loc, _), d in zip(found, self.se3_head.decode(pred)):
+            if d is None:
+                continue
+            poses[loc["entry"]] = d
+            info["se3_entries"].append({"entry": loc["entry"], "translation_m": d[0],
+                                        "distance_m": d[1], "rotation_deg": d[2]})
+        if self.cfg.MODEL.SE3_HEAD.OVERRIDE_TEXT and poses:
+            text = rewrite_move_poses(text, poses)
+        return text, info
+
     def forward(self, batched_inputs):
         """Run one forward pass on a single-scene batch.
 
@@ -1376,20 +1507,32 @@ class Qwen3D(nn.Module):
             else:
                 text_input.append(template.format(target_sentence=target_sentence[i]))
 
-        inputs = self.qwen_processor.tokenizer(text_input, return_tensors="pt").to(
-            self.qwen_model.device
-        )
+        # MODEL.SE3_HEAD (training): the answer's distance values, located by character offset
+        # (mapper) and mapped to tokens through the tokenizer's offsets.
+        se3_lang = None
+        if self.se3_head is not None and self.training and not batched_inputs[0].get("text_only", False):
+            lang = (batched_inputs[0].get("sr3d_data") or [{}])[0]
+            if (len(lang.get("se3_char_offsets") or []) > 0 and lang["answers"]
+                    and answers[0] == lang["answers"][0]
+                    and text_input[0].endswith(answers[0] + "<|im_end|>\n")):
+                se3_lang = lang
+        inputs = self.qwen_processor.tokenizer(
+            text_input, return_tensors="pt", return_offsets_mapping=se3_lang is not None
+        ).to(self.qwen_model.device)
+        se3_tokens = None
+        if se3_lang is not None:
+            answer_char0 = len(text_input[0]) - len(answers[0] + "<|im_end|>\n")
+            se3_tokens = self._se3_token_indices(
+                inputs.pop("offset_mapping")[0],
+                [answer_char0 + c for c in se3_lang["se3_char_offsets"]],
+            )
+            se3_text_len = inputs["input_ids"].size(1)
 
         if not batched_inputs[0].get("text_only", False):
             input_ids = inputs["input_ids"]
             attention_mask = inputs["attention_mask"]
 
-            # LoRA wraps the base model an extra level deep.
-            if self.cfg.USE_LORA:
-                embed_tokens = self.qwen_model.base_model.model.model.embed_tokens
-            else:
-                embed_tokens = self.qwen_model.model.embed_tokens
-            inputs_embeds = embed_tokens(input_ids)
+            inputs_embeds = self._embed_tokens()(input_ids)
 
             # Locate the placeholder token in the prompt that we will replace
             # with the per-point (3D) or per-patch (2D) Qwen features.
@@ -1469,6 +1612,14 @@ class Qwen3D(nn.Module):
 
         inputs["use_causal_mask"] = self.cfg.CAUSAL_MASK
 
+        # SE(3) head anchors: the hidden state that predicts a distance value's first token. The
+        # placeholders before the answer were expanded into voxel / image tokens, shifting it.
+        se3_anchors = se3_rows = se3_info = None
+        if se3_tokens is not None:
+            shift = inputs["input_ids"].size(1) - se3_text_len
+            se3_rows = [i for i, k in enumerate(se3_tokens) if k > 0]
+            se3_anchors = [se3_tokens[i] + shift - 1 for i in se3_rows]
+
         # Locate the answer span in the prompt: answer_start is the first
         # answer token (inclusive), answer_end is the last (inclusive).
         # The "+3" skips the assistant role / start-of-turn tokens emitted by
@@ -1525,32 +1676,7 @@ class Qwen3D(nn.Module):
                     token_weights[b, s : s + len(w)] = torch.tensor(
                         w, dtype=torch.float32, device=token_weights.device)
 
-            if not self.cfg.CAUSAL_MASK:
-                # Build a per-example 4D attention mask: bidirectional on the
-                # prompt (so points can attend to each other) and causal over
-                # the answer span.
-                full_padding_mask = build_full_mask(
-                    inputs["padding_mask"], inputs["padding_mask"].device
-                )
-                causal_mask = torch.tril(
-                    torch.ones(
-                        (L, L),
-                        dtype=torch.bool,
-                        device=inputs["attention_mask"].device,
-                    )
-                )
-                for b in range(bs):
-                    full_padding_mask[b, 0, : answer_start[b], answer_start[b] :] = False
-                    full_padding_mask[b, 0, answer_start[b] :, answer_start[b] :] = (
-                        causal_mask[answer_start[b] :, answer_start[b] :]
-                    )
-                inputs["attention_mask"] = torch.where(
-                    full_padding_mask,
-                    0.0,
-                    torch.finfo(self.qwen_model.dtype).min,
-                )
-            else:
-                inputs["attention_mask"] = inputs["padding_mask"]
+            inputs["attention_mask"] = self._answer_attention_mask(inputs["padding_mask"], answer_start)
 
             inputs["generate_mode"] = generation
             # Weighted: the LM returns logits only and the loss is computed here instead.
@@ -1582,6 +1708,10 @@ class Qwen3D(nn.Module):
             text_output_features = text_generate.hidden_states[0][-1]
             if not isinstance(text_decoded, list):
                 text_decoded = [text_decoded]
+            if self.se3_head is not None and batched_inputs[0].get("generate_only", False) \
+                    and (batched_inputs[0].get("sr3d_data") or [{}])[0].get("task") == "describe":
+                text_decoded[0], se3_info = self._se3_apply(
+                    inputs, text_output_ids, int(answer_start[0]), text_decoded[0])
 
         # Generation-only datasets (text benchmarks) short-circuit before the
         # mask decoder.
@@ -1597,6 +1727,19 @@ class Qwen3D(nn.Module):
                     else:
                         losses.pop(k)
 
+                if se3_anchors:
+                    se3_pred = self.se3_head(text_output_features[0, se3_anchors])
+                    se3_target = se3_lang["se3_targets"][se3_rows].to(se3_pred.device)
+                    se3_loss, se3_trans, se3_rot = self.se3_head.loss(se3_pred, se3_target)
+                    losses["loss_se3"] = se3_loss * self.cfg.MODEL.SE3_HEAD.LOSS_WEIGHT
+                    try:  # components, for monitoring only (not summed into the loss)
+                        from detectron2.utils.events import get_event_storage
+                        get_event_storage().put_scalars(
+                            se3_trans_loss=se3_trans.item(), se3_rot_loss=se3_rot.item(),
+                            se3_anchors=float(len(se3_anchors)))
+                    except AssertionError:  # no event storage
+                        pass
+
                 if (
                     self.cfg.MULTI_TASK_TRAINING
                     and not self.cfg.IID_MULTITASK_TRAINING
@@ -1607,6 +1750,8 @@ class Qwen3D(nn.Module):
                     else:
                         losses["loss_2d"] = sum(losses.values())
                 return losses
+            if se3_info is not None:
+                return text_decoded, {"vlmcd_se3": [se3_info]}
             return text_decoded, None
 
         # Extract point / text features from the LLM's last hidden state, then

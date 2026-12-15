@@ -540,6 +540,18 @@ def add_maskformer2_video_config(cfg):
     cfg.VOXEL_POINT_ENCODER.HIDDEN_DIM = 128
     cfg.VOXEL_POINT_ENCODER.POINTS_PER_VOXEL = 32  # random subset of each voxel's points (mapper)
     cfg.VOXEL_POINT_ENCODER.LR_MULTIPLIER = 10.0   # the encoder trains from scratch (SOLVER.BASE_LR x this)
+    # Auxiliary SE(3) regression head (qwen3d/modeling/se3_head.py): for each moved object whose
+    # describe entry gives distance_m, an fp32 MLP on the LLM hidden state that predicts the first
+    # token of that value regresses the exact move (translation [3] + rotation 6D), loss smooth-L1
+    # + rotation-matrix Frobenius, times LOSS_WEIGHT. At eval, a teacher-forced pass over the
+    # generated answer applies it; with OVERRIDE_TEXT its distance_m / rotation_deg replace the text
+    # values (and translation_m is added). Needs se3_targets.json (data_video/datasets/vlm_cd_se3.py).
+    cfg.MODEL.SE3_HEAD = CN()
+    cfg.MODEL.SE3_HEAD.ENABLED = False
+    cfg.MODEL.SE3_HEAD.LOSS_WEIGHT = 0.1
+    cfg.MODEL.SE3_HEAD.HIDDEN_DIM = 512
+    cfg.MODEL.SE3_HEAD.OVERRIDE_TEXT = True
+    cfg.MODEL.SE3_HEAD.TARGETS_FILE = ""  # "" = $VLMCD_DATA_DIR/se3_targets.json
     cfg.VLMCD.RETRIES = 5                # Hub read attempts per example
     # "3d": frames lifted with depth and poses into voxel tokens (Qwen-3D). "2d": the 2D
     # baseline, the same RGB frames as plain Qwen2.5-VL images (one <|image_pad|> block per

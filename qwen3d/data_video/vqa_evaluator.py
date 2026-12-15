@@ -40,7 +40,7 @@ tokenizer = PTBTokenizer()
 
 # Change-detection metrics live in their own module so vlm_cd/score_vlm_cd.py can load them
 # without importing the package.
-from qwen3d.data_video.vlmcd_metrics import vlmcd_metrics  # noqa: E402
+from qwen3d.data_video.vlmcd_metrics import translation_metrics, vlmcd_metrics  # noqa: E402
 
 
 class VQAEvaluator(DatasetEvaluator):
@@ -135,6 +135,9 @@ class VQAEvaluator(DatasetEvaluator):
                                        "FRAMES_PER_STATE")}
         gen = self.cfg.get("GEN_KWARGS")
         out["MAX_NEW_TOKENS"] = gen.get("max_new_tokens") if gen else None  # json_compliance_vlm_cd.py
+        se3 = self.cfg.MODEL.get("SE3_HEAD")
+        if se3 is not None and se3.ENABLED:  # predictions' distance_m / rotation_deg may be the head's
+            out["SE3_HEAD_OVERRIDE_TEXT"] = bool(se3.OVERRIDE_TEXT)
         return out
 
     # called per batch
@@ -150,12 +153,23 @@ class VQAEvaluator(DatasetEvaluator):
                     self.results.append((outputs[0][i].lower(), [answer.lower() for answer in inputs[0]['sr3d_data'][i]['answers']]))
                 elif self.dataset_name.startswith('vlmcd_'):
                     self.results.append((outputs[0][i].lower().strip(), [answer.lower() for answer in inputs[0]['sr3d_data'][i]['answers']]))
-                    self.vlmcd_records.append({
+                    record = {
                         "example_id": inputs[0]['sr3d_data'][i]['example_id'],
                         "frame_ids": inputs[0].get('frame_ids'),
                         "prediction": outputs[0][i].strip(),
                         "answer": inputs[0]['sr3d_data'][i]['answers'][0],
-                    })
+                    }
+                    # MODEL.SE3_HEAD: the raw generated text (before the head rewrote it), the head's
+                    # outputs, and the true translation of each answer entry the head is scored on.
+                    se3 = outputs[1].get("vlmcd_se3") if isinstance(outputs[1], dict) else None
+                    if se3:
+                        record["pred_text_raw"] = se3[i]["pred_text_raw"].strip()
+                        record["se3_head"] = se3[i]["se3_entries"]
+                    lang = inputs[0]['sr3d_data'][i]
+                    if lang.get("se3_entries"):
+                        record["answer_translation_m"] = [
+                            [k, t[:3]] for k, t in zip(lang["se3_entries"], lang["se3_targets"].tolist())]
+                    self.vlmcd_records.append(record)
             else:
                 if self.dataset_name == "mmlupro_text_bench":
                     self.results.append((outputs[0][i].lower(), inputs[i]['answer'].lower()))
@@ -233,6 +247,8 @@ class VQAEvaluator(DatasetEvaluator):
         if self.dataset_name.startswith('vlmcd_'):
             order = self._vlmcd_settings().get("ANSWER_ORDER") or "size"
             eval_results.update(vlmcd_metrics(self.dataset_name, res, order))
+            if any("answer_translation_m" in r for r in self.vlmcd_records):
+                eval_results.update(translation_metrics(self.vlmcd_records))
             self._save_vlmcd_predictions(eval_results)
 
         if is_dist_avail_and_initialized():

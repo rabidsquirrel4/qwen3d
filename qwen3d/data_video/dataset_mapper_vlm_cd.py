@@ -52,6 +52,8 @@ from PIL import Image
 
 from .data_utils import get_multiview_xyz, qwen_preprocess_frames
 from .datasets.vlm_cd import ACTIONS, PRESENT, answer, dataset_task, load_index, question
+from .datasets.vlm_cd import distance_value_offsets, order_changes
+from .datasets.vlm_cd_se3 import attach_se3_targets, load_se3_targets
 
 logger = logging.getLogger(__name__)
 
@@ -921,6 +923,11 @@ class VlmCdDatasetMapper:
         # from the raw before point cloud instead of RGB-D frames.
         self.single_view = int(self.vc.AFTER_FRAMES) > 0
         self.points_map = self.vc.MAP_SOURCE == "points"
+        # MODEL.SE3_HEAD: give each index move its exact transform (se3_targets.json sidecar).
+        self.se3_head = bool(cfg.MODEL.SE3_HEAD.ENABLED)
+        if self.se3_head:
+            n = attach_se3_targets(self.index, load_se3_targets(cfg.MODEL.SE3_HEAD.TARGETS_FILE or None))
+            logger.info(f"vlmcd: SE(3) head targets for {n} moves")
 
         from transformers import AutoProcessor
         processor = AutoProcessor.from_pretrained(
@@ -1573,6 +1580,7 @@ class VlmCdDatasetMapper:
             "task": self.task,
             "visible_changes": [[c["action"], c["category"]] for c in changes],
             "counts": counts,
+            **self.se3_fields(changes, target),
         }
         if self.action_weights is not None:
             # One weight per answer token, parallel to "answers" (VLMCD.ACTION_LOSS_ALPHA, training only).
@@ -1605,6 +1613,35 @@ class VlmCdDatasetMapper:
             "use_ghost": False,
             "pseudo_2d_aug": False,
         }
+
+    def se3_fields(self, changes, target):
+        """Targets of the SE(3) head (``MODEL.SE3_HEAD``), aligned to the answer's entries.
+
+        Every ``describe`` entry whose ``distance_m`` value can be located in ``target``
+        (``distance_value_offsets``) and whose change has an exact transform (``se3``) gets one
+        row; count prompts and other entries get none.
+
+        Returns
+        -------
+        dict
+            Empty when the head is off or the task is not ``describe``; otherwise
+            ``se3_targets`` float32 ``(M, 9)`` (translation xyz in metres, rotation 6D),
+            ``se3_char_offsets`` (M character offsets in ``target`` of each distance value's
+            first character) and ``se3_entries`` (M entry indices into
+            ``parse_describe_entries(target)``).
+        """
+        if not self.se3_head or self.task != "describe":
+            return {}
+        ordered = order_changes(changes, self.vc.ANSWER_ORDER)  # the order answer() lists them in
+        rows, offsets, entries = [], [], []
+        for loc in distance_value_offsets(target):
+            se3 = ordered[loc["entry"]].get("se3") if loc["entry"] < len(ordered) else None
+            if se3 is not None:
+                rows.append(se3)
+                offsets.append(loc["value_start"])
+                entries.append(loc["entry"])
+        return {"se3_targets": torch.tensor(rows, dtype=torch.float32).reshape(-1, 9),
+                "se3_char_offsets": offsets, "se3_entries": entries}
 
     def sample_2d(self, dataset_dict, fr, before_ids, after_ids, changes, prompt, target, size):
         """The 2D-baseline sample (``VLMCD.INPUT_MODE 2d``): the frames as plain images.

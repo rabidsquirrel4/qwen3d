@@ -18,6 +18,9 @@ Metric groups (``describe``):
   precision / recall / F1 at ``ROT_F1_THRESHOLDS`` degrees.
 - **final pose** (``move_pose_*``, ``finalpose``): for moves with a true ``final_pose``, the
   error of its translation (metres, Euclidean) and yaw (degrees, wrapped to 180).
+- **head translation** (``move_trans_*``, ``MODEL.SE3_HEAD``): median Euclidean error of the
+  head's ``translation_m`` over the distance pairs (``translation_metrics``, from the
+  evaluator's records, which carry the true translations).
 - **boxes** (``bbox_*``, ``VLMCD.ANSWER_BBOX``): per state, true boxes of the same action and class
   paired with predicted ones by centre distance; centre error in metres and 3D IoU.
 - **volumes** (``volume_*``): for every true entry with a ``volume_m3`` (``VLMCD.ANSWER_VOLUME``),
@@ -274,6 +277,54 @@ def rotation_metrics(pairs, n_gt, n_missing, n_pred=0):
         out[f"move_rot_acc_{t}deg"] = float(np.mean(ae <= t)) if pairs else 0.0
     out["move_rot_pairs"] = float(len(pairs))
     out["move_rot_missing"] = float(n_missing)
+    return out
+
+
+def translation_metrics(records):
+    """``move_trans_*``: error of the SE(3) head's ``translation_m`` (``MODEL.SE3_HEAD``).
+
+    Over the same pairs as ``move_dist_*`` (``match_values`` on ``distance_m``, re-done here
+    with entry indices), the Euclidean distance between a predicted move's ``translation_m``
+    and the true translation of its paired entry. The true translations come from the
+    evaluator's records, not from the answer text.
+
+    Parameters
+    ----------
+    records : list of dict
+        Predictions-file records: ``prediction``, ``answer`` and ``answer_translation_m``
+        (``[[entry, [dx, dy, dz]], ...]``, entries of ``parse_describe_entries(answer)``).
+
+    Returns
+    -------
+    dict
+        ``move_trans_err_medae_m`` (median error, metres) and ``move_trans_pairs`` (pairs whose
+        prediction gives a ``translation_m`` and whose true entry has a translation).
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    errs = []
+    for r in records:
+        true_t = {int(k): t for k, t in r.get("answer_translation_m") or []}
+        if not true_t:
+            continue
+        pr = vlm_cd.parse_describe_entries(r["prediction"])
+        gr = vlm_cd.parse_describe_entries(r["answer"])
+        for grp in {(e["action"], e["category"]) for e in gr
+                    if e["distance_m"] is not None and e["action"] == "move"}:
+            g = [j for j, e in enumerate(gr) if (e["action"], e["category"]) == grp and e["distance_m"] is not None]
+            p = [j for j, e in enumerate(pr) if (e["action"], e["category"]) == grp and e["distance_m"] is not None]
+            if not p:
+                continue
+            cost = np.abs(np.array([pr[j]["distance_m"] for j in p])[:, None]
+                          - np.array([gr[j]["distance_m"] for j in g])[None, :])
+            for a, b in zip(*linear_sum_assignment(cost)):
+                tp, tg = pr[p[a]]["translation_m"], true_t.get(g[b])
+                if tp is not None and tg is not None:
+                    errs.append(float(np.linalg.norm(np.subtract(tp, tg))))
+    out = {"move_trans_pairs": float(len(errs))}
+    if errs:
+        out["move_trans_err_medae_m"] = float(np.median(errs))
+    print(", ".join(f"{k}: {v:.4f}" for k, v in out.items()))
     return out
 
 
