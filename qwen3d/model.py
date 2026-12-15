@@ -57,6 +57,29 @@ from .utils.memory import retry_if_cuda_oom
 logger = logging.getLogger(__name__)
 
 
+def weighted_lm_loss(logits, labels, weights, answer_start):
+    """Language-modelling loss with per-token weights (``VLMCD.ACTION_LOSS_ALPHA``).
+
+    The same next-token cross-entropy as ``Qwen2_5_VLForConditionalGeneration.forward`` in
+    generate mode (``logits`` start at ``answer_start - 1``), but averaged with ``weights``:
+    ``sum_t w_t * nll_t / sum_t w_t`` over the non-ignored labels, so all-1 weights give the
+    plain mean and the loss scale does not depend on the weights.
+
+    Args:
+        logits: [B, L - answer_start + 1, V] LM head output from position ``answer_start - 1``.
+        labels: [B, L] token ids, -100 where ignored.
+        weights: [B, L] float per-token weights.
+        answer_start: first answer position, as passed to the LM.
+    """
+    labels = labels[:, answer_start:].reshape(-1)
+    weights = weights[:, answer_start:].reshape(-1)
+    shift_logits = logits.float()[..., :-1, :].contiguous().view(-1, logits.size(-1))
+    nll = F.cross_entropy(shift_logits, labels, ignore_index=-100, reduction="none")
+    weights = weights * (labels != -100)
+    return (nll * weights).sum() / weights.sum()
+
+
+
 @META_ARCH_REGISTRY.register()
 class Qwen3D(nn.Module):
     """
@@ -1145,6 +1168,7 @@ class Qwen3D(nn.Module):
         bs = len(batched_inputs)
         assert bs == 1, "Currently only batch size of 1 is supported for qwen3D design"
         voxel_state = None  # [1, N] scan id per voxel when a sample holds several scans
+        answer_weights = None  # per-answer-token loss weights (VLMCD.ACTION_LOSS_ALPHA), training only
 
         if not batched_inputs[0].get("text_only", False):
             images = []
@@ -1305,6 +1329,13 @@ class Qwen3D(nn.Module):
                         if "sr3d_data" in sample and "answers" in sample["sr3d_data"][0]
                         else ""
                         for sample in batched_inputs
+                    ]
+                    # One weight per token of the chosen answer (parallel to "answers"), or None.
+                    answer_weights = [
+                        sample["sr3d_data"][0]["answer_token_weights"][sample["sr3d_data"][0]["answers"].index(a)]
+                        if "sr3d_data" in sample and "answer_token_weights" in sample["sr3d_data"][0]
+                        else None
+                        for sample, a in zip(batched_inputs, answers)
                     ]
                 else:
                     answers = [
@@ -1474,6 +1505,26 @@ class Qwen3D(nn.Module):
             mask = (positions >= answer_start[:, None]) & (positions <= answer_end[:, None])
             inputs["labels"] = torch.where(mask, inputs["input_ids"], inputs["labels"])
 
+            # Per-token loss weights: the answer's tokens take the mapper's weights, every other
+            # label token (<|im_end|> and the newline after it) weighs 1. The answer is followed by
+            # <|im_end|> at answer_end - 1, so its n tokens must end exactly there.
+            token_weights = None
+            if self.training and generation and answer_weights is not None and any(
+                w is not None for w in answer_weights
+            ):
+                token_weights = torch.ones_like(inputs["labels"], dtype=torch.float32)
+                for b, w in enumerate(answer_weights):
+                    if w is None:
+                        continue
+                    s = int(answer_start[b])
+                    if s + len(w) != int(answer_end[b]) - 1:
+                        logger.warning(
+                            f"answer token weights: {len(w)} weights for {int(answer_end[b]) - 1 - s} "
+                            "answer tokens; this example keeps weight 1")
+                        continue
+                    token_weights[b, s : s + len(w)] = torch.tensor(
+                        w, dtype=torch.float32, device=token_weights.device)
+
             if not self.cfg.CAUSAL_MASK:
                 # Build a per-example 4D attention mask: bidirectional on the
                 # prompt (so points can attend to each other) and causal over
@@ -1502,9 +1553,13 @@ class Qwen3D(nn.Module):
                 inputs["attention_mask"] = inputs["padding_mask"]
 
             inputs["generate_mode"] = generation
+            # Weighted: the LM returns logits only and the loss is computed here instead.
+            labels = inputs.pop("labels") if token_weights is not None else None
             text_head_outputs = self.qwen_model(**inputs)
             text_output_features = text_head_outputs.hidden_states[-1]
             text_loss = text_head_outputs.loss
+            if token_weights is not None:
+                text_loss = weighted_lm_loss(text_head_outputs.logits, labels, token_weights, answer_start)
         else:
             inputs["use_cache"] = True
             if not batched_inputs[0].get("text_only", False):

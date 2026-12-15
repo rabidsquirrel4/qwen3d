@@ -113,7 +113,7 @@ def get_multiple_train_3d_dataset_dicts(cfg):
 
     mappers = [
         VlmCdDatasetMapper(
-            cfg, is_train=True, dataset_name=dataset_name,
+            cfg, is_train=True, dataset_name=dataset_name, dataset_dicts=dataset_dict,
         ) if dataset_name.startswith("vlmcd_") else ScannetDatasetMapper(
             cfg, is_train=True,
             dataset_name=dataset_name,
@@ -296,9 +296,15 @@ def _train_loader_from_config(cfg, mapper, *, dataset=None, sampler=None):
         logger.info("Using training sampler {}".format(sampler_name))
         print("len(dataset)", len(dataset))
         if sampler_name == "CountBalancedSampler":
-            sampler = CountBalancedSampler(vlmcd_change_counts(dataset),
+            from qwen3d.data_video.datasets.vlm_cd import scene_source, true_change_count
+            records = vlmcd_index_records(dataset)
+            source_alpha = cfg.DATALOADER.SOURCE_BALANCE_ALPHA
+            sampler = CountBalancedSampler([true_change_count(r) for r in records],
                                            seed=cfg.SEED if cfg.SEED >= 0 else None,
-                                           alpha=cfg.DATALOADER.COUNT_BALANCE_ALPHA)
+                                           alpha=cfg.DATALOADER.COUNT_BALANCE_ALPHA,
+                                           max_ratio=cfg.DATALOADER.COUNT_BALANCE_MAX_RATIO,
+                                           sources=[scene_source(r) for r in records] if source_alpha else None,
+                                           source_alpha=source_alpha)
         else:
             sampler = TrainingSampler(len(dataset))
 
@@ -828,13 +834,13 @@ class MultiTaskTrainingSampler(Sampler):
             yield from indices[rand_perm].tolist()
 
 
-def vlmcd_change_counts(dataset):
-    """True change count (``total_changes`` else ``len(changes)``) of every VLM-CD entry.
+def vlmcd_index_records(dataset):
+    """Index record of every VLM-CD entry, in dataset order.
 
     ``dataset`` is the train loader's dataset: a list of dataset dicts, or the
     ``ConcatDataset`` / ``MapDataset`` nesting built by ``merge_datasets``.
     """
-    from qwen3d.data_video.datasets.vlm_cd import load_index, true_change_count
+    from qwen3d.data_video.datasets.vlm_cd import load_index
 
     def dicts(ds):
         if isinstance(ds, torch.utils.data.ConcatDataset):
@@ -846,48 +852,132 @@ def vlmcd_change_counts(dataset):
     flat = dicts(dataset)
     assert len(flat) == len(dataset), f"flattened {len(flat)} dicts for a dataset of {len(dataset)}"
     index = load_index()["examples"]
-    return [true_change_count(index[d["example_id"]]) for d in flat]
+    return [index[d["example_id"]] for d in flat]
 
 
 class CountBalancedSampler(Sampler):
-    """Infinite training sampler that reweights change counts by a power ``alpha``.
+    """Infinite training sampler that reweights change counts (and optionally scene sources).
 
-    Each draw picks a count ``c`` among the counts present in ``counts`` with probability
-    proportional to ``n_c ** (1 - alpha)`` (``n_c`` = entries with count ``c``), then a
-    dataset index uniformly among the entries with that count. ``alpha`` = 0 is natural
-    sampling (every entry equally likely), 0.5 square-root reweighting, 1 every count
-    equally often. Like detectron2's ``TrainingSampler``, all ranks generate the same
-    seeded stream and rank ``r`` keeps ``indices[r::world_size]``.
+    Entries are grouped into cells: one per change count, or, when ``sources`` are given and
+    ``source_alpha`` > 0, one per (change count, source) pair. Each draw picks a cell with
+    probability proportional to ``n_cell * n_count ** -alpha * n_source ** -source_alpha``
+    (``n_count`` = entries with the cell's count, ``n_source`` = entries with its source),
+    then a dataset index uniformly within the cell. Without sources this is
+    ``P(count c) ~ n_c ** (1 - alpha)``: ``alpha`` = 0 is natural sampling (every entry equally
+    likely), 0.5 square-root reweighting, 1 every count equally often. Like detectron2's
+    ``TrainingSampler``, all ranks generate the same seeded stream and rank ``r`` keeps
+    ``indices[r::world_size]``.
     """
 
-    def __init__(self, counts, seed: Optional[int] = None, alpha: float = 1.0):
+    def __init__(self, counts, seed: Optional[int] = None, alpha: float = 1.0, max_ratio: float = 0.0,
+                 sources=None, source_alpha: float = 0.0):
         """
         Args:
             counts (list[int]): change count of each dataset entry.
             seed (int): seed shared by all ranks; None = ``comm.shared_random_seed()``.
-            alpha (float): count reweighting power; P(count c) ~ n_c ** (1 - alpha).
+            alpha (float): count reweighting power; an entry's weight ~ n_count ** -alpha.
+            max_ratio (float): if > 0, no cell is drawn more than ``max_ratio`` times as often as
+                under natural sampling; the excess goes to the other cells in proportion to their
+                reweighted probability. Without it a count with a handful of entries (e.g. 6
+                scenes with 16 changes) is oversampled ~10x under square-root weighting, so the
+                model memorizes those few scenes.
+            sources (list[str]): scene source of each dataset entry (``vlm_cd.scene_source``);
+                only used when ``source_alpha`` > 0.
+            source_alpha (float): source reweighting power; an entry's weight is further
+                multiplied by n_source ** -source_alpha. 0 = off: the cells, probabilities and
+                index stream are exactly those of count-only balancing.
         """
         counts = np.asarray(counts)
         if counts.size == 0:
             raise ValueError("CountBalancedSampler needs a non-empty dataset")
-        self._counts = np.unique(counts)
-        self._groups = [np.flatnonzero(counts == c) for c in self._counts]
-        sizes = np.array([len(g) for g in self._groups], dtype=np.float64)
         self._alpha = float(alpha)
-        weights = sizes ** (1.0 - self._alpha)
-        self._probs = weights / weights.sum()
+        self._source_alpha = float(source_alpha)
+        by_source = sources is not None and self._source_alpha != 0.0
+        self._counts = np.unique(counts)
+        if by_source:
+            sources = np.asarray(sources)
+            if sources.shape != counts.shape:
+                raise ValueError(f"{sources.size} sources for {counts.size} counts")
+            self._sources, source_idx = np.unique(sources, return_inverse=True)
+            count_idx = np.searchsorted(self._counts, counts)
+            cell_ids, cell_of = np.unique(count_idx * len(self._sources) + source_idx, return_inverse=True)
+            self._groups = [np.flatnonzero(cell_of == k) for k in range(len(cell_ids))]
+            self._cell_count = self._counts[cell_ids // len(self._sources)]
+            self._cell_source = self._sources[cell_ids % len(self._sources)]
+            sizes = np.array([len(g) for g in self._groups], dtype=np.float64)
+            n_count = np.bincount(count_idx, minlength=len(self._counts)).astype(np.float64)
+            n_source = np.bincount(source_idx, minlength=len(self._sources)).astype(np.float64)
+            weights = (sizes * n_count[cell_ids // len(self._sources)] ** -self._alpha
+                       * n_source[cell_ids % len(self._sources)] ** -self._source_alpha)
+        else:
+            self._sources = None
+            self._groups = [np.flatnonzero(counts == c) for c in self._counts]
+            self._cell_count = self._counts
+            self._cell_source = None
+            sizes = np.array([len(g) for g in self._groups], dtype=np.float64)
+            weights = sizes ** (1.0 - self._alpha)
+        probs = weights / weights.sum()
+        natural = sizes / sizes.sum()
+        capped = np.zeros(len(probs), dtype=bool)
+        if max_ratio > 0:
+            while True:
+                cap = max_ratio * natural
+                over = ~capped & (probs > cap)
+                if not over.any():
+                    break
+                capped |= over
+                free = ~capped
+                probs = np.where(capped, cap, probs)
+                if free.any():
+                    probs[free] *= (1.0 - probs[capped].sum()) / probs[free].sum()
+        self._probs = probs / probs.sum()
+        # Uniform over counts draws cells with rng.integers (the stream from before alpha existed);
+        # only valid while no count is capped and cells are counts.
+        self._uniform = not by_source and self._alpha == 1.0 and not capped.any()
         if seed is None:
             seed = comm.shared_random_seed()
         self._seed = int(seed)
         self._rank = comm.get_rank()
         self._world_size = comm.get_world_size()
-        logger = logging.getLogger(__name__)
-        logger.info(
-            "CountBalancedSampler: dataset entries per change count: "
-            + ", ".join(f"{c}: {len(g)}" for c, g in zip(self._counts.tolist(), self._groups)))
-        logger.info(
-            f"CountBalancedSampler: alpha={alpha}, draw probability per change count: "
-            + ", ".join(f"{c}: {p:.4f}" for c, p in zip(self._counts.tolist(), self._probs.tolist())))
+        self._log(sizes)
+
+    def _log(self, sizes):
+        """Log entries, draw probabilities and oversampling (draw / natural rate) per count, source, cell."""
+        logger = logging.getLogger("detectron2")  # has a handler; this module's own INFO lines are dropped
+        natural = sizes / sizes.sum()
+
+        def per(keys, cell_keys):
+            """Entries, draw probability and oversampling per key, summed over the cells."""
+            of = np.searchsorted(keys, cell_keys)
+            n = np.bincount(of, weights=sizes, minlength=len(keys))
+            p = np.bincount(of, weights=self._probs, minlength=len(keys))
+            return n.astype(int).tolist(), p, p / (n / sizes.sum())
+
+        def fmt(keys, values, spec):
+            return ", ".join(f"{k}: {v:{spec}}" for k, v in zip(keys, values))
+
+        count_keys = self._counts.tolist()
+        count_n, count_p, count_over = per(self._counts, self._cell_count)
+        logger.info("CountBalancedSampler: dataset entries per change count: " + fmt(count_keys, count_n, "d"))
+        logger.info(f"CountBalancedSampler: alpha={self._alpha}, source_alpha={self._source_alpha}, "
+                    "draw probability per change count: " + fmt(count_keys, count_p.tolist(), ".4f"))
+        over = f"max oversampling per count {count_over.max():.2f}x"
+        if self._cell_source is not None:
+            source_keys = self._sources.tolist()
+            source_n, source_p, source_over = per(self._sources, self._cell_source)
+            logger.info("CountBalancedSampler: dataset entries per source: " + fmt(source_keys, source_n, "d"))
+            logger.info("CountBalancedSampler: draw probability per source: "
+                        + fmt(source_keys, source_p.tolist(), ".4f"))
+            cell_keys = [f"{c}/{s}" for c, s in zip(self._cell_count.tolist(), self._cell_source.tolist())]
+            logger.info("CountBalancedSampler: draw probability per cell (count/source, entries): "
+                        + ", ".join(f"{k} ({len(g)}): {p:.4f}"
+                                    for k, g, p in zip(cell_keys, self._groups, self._probs.tolist())))
+            over += f", per source {source_over.max():.2f}x"
+        else:
+            cell_keys = count_keys
+        ratio = self._probs / natural
+        worst = int(ratio.argmax())
+        logger.info(f"CountBalancedSampler: {over}, per cell {ratio[worst]:.2f}x (cell {cell_keys[worst]})")
 
     def __iter__(self):
         yield from itertools.islice(self._infinite_indices(), self._rank, None, self._world_size)
@@ -898,7 +988,7 @@ class CountBalancedSampler(Sampler):
         cdf = np.cumsum(self._probs)
         cdf[-1] = 1.0
         while True:
-            if self._alpha == 1.0:   # uniform over counts: the same stream as before alpha existed
+            if self._uniform:   # uniform over counts: the same stream as before alpha existed
                 group = rng.integers(len(self._groups), size=4096)
             else:
                 group = np.searchsorted(cdf, rng.random(4096), side="right")

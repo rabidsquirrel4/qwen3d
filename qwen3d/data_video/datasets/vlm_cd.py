@@ -136,6 +136,32 @@ def true_change_count(rec):
     return int(rec["total_changes"]) if "total_changes" in rec else len(rec["changes"])
 
 
+def scene_source(rec):
+    """Scene generator of an example, from its ``scene_name`` (``floor_plan`` in older indexes).
+
+    The 10k-mixed release names iTHOR rooms ``FloorPlan<n>[_physics]``, ProcTHOR houses
+    ``train_<n>`` and Holodeck scenes ``val_<n>``.
+
+    Parameters
+    ----------
+    rec : dict
+        Index record.
+
+    Returns
+    -------
+    str
+        ``"ithor"``, ``"procthor"``, ``"holodeck"``, or ``"other"`` for any other name.
+    """
+    name = str(rec.get("scene_name") or rec.get("floor_plan") or "")
+    if name.startswith("FloorPlan"):
+        return "ithor"
+    if name.startswith("train_"):
+        return "procthor"
+    if name.startswith("val_"):
+        return "holodeck"
+    return "other"
+
+
 def clean_surface(name):
     """Readable support-surface name.
 
@@ -337,8 +363,10 @@ def question(task, state_encoding="time", answer_format="json",
     n_frames : int, optional
         Frames per state, named in the ``2d`` intro.
     same_views : bool
-        ``2d``: both states use the same camera poses (``VLMCD.SAME_FRAMES``), which the
-        intro then says.
+        ``2d``: both states use the same camera poses (``VLMCD.SAME_FRAMES`` on one camera
+        path), which the intro then says. The mapper passes False when the example's resolved
+        path mode is cross (``VLMCD.PATH_MODE`` cross, or mixed drawing cross), since the after
+        frames then come from the after camera path.
     order : str
         ``VLMCD.ANSWER_ORDER``; with ``size`` a ``json`` ``describe`` prompt states the order.
     volume : bool
